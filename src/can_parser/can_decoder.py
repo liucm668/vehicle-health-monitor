@@ -91,32 +91,39 @@ class CANDecoder:
     def _extract_signal(data: bytes, signal: SignalDef) -> int:
         """从报文字节中提取信号的原始值
 
-        处理要点:
-        - Intel (little-endian): start_bit是LSB位置，bit向高位增长
-        - Motorola (big-endian): start_bit是MSB位置，bit向低位增长
-        - 有符号信号需要符号扩展
+        DBC中的start_bit采用SAE J1939/Vector约定:
+        - Intel (little-endian): start_bit是LSB在报文中的位编号
+          位编号规则: byte[0]的bit0=0, bit1=1, ..., bit7=7; byte[1]的bit0=8, ...
+        - Motorola (big-endian): start_bit是MSB在报文中的位编号
+          位编号规则: byte[0]的bit7=7, bit6=6, ..., bit0=0; byte[1]的bit7=15, ...
+
+        本实现将数据转为little-endian整数后按位提取。
         """
         if len(data) == 0:
             return 0
 
-        # Convert data to a single integer (big-endian byte order for bit manipulation)
-        data_int = int.from_bytes(data, byteorder="big")
-        total_bits = len(data) * 8
+        # Convert data to little-endian integer (byte[0] is least significant)
+        # This matches the DBC bit numbering convention directly
+        data_int = int.from_bytes(data, byteorder="little")
 
         if signal.byte_order == "little_endian":
-            # Intel byte order: start_bit is LSB position
+            # Intel: start_bit is the LSB position in LE bit numbering
             lsb = signal.start_bit
             mask = (1 << signal.bit_length) - 1
-            raw = (data_int >> (total_bits - lsb - signal.bit_length)) & mask
+            raw = (data_int >> lsb) & mask
         else:
-            # Motorola byte order: start_bit is MSB position
-            msb = signal.start_bit
-            # Convert Motorola bit numbering to linear bit position
-            byte_idx = msb // 8
-            bit_in_byte = msb % 8
-            lsb_linear = (7 - byte_idx) * 8 + bit_in_byte - signal.bit_length + 1
+            # Motorola: start_bit is MSB position in BE-style numbering
+            # Convert to LE bit position of LSB
+            msb_be = signal.start_bit
+            byte_idx = msb_be // 8
+            bit_in_byte = msb_be % 8
+            # In BE numbering: byte N, bit B → LE bit position = N*8 + B
+            # MSB in LE = byte_idx * 8 + bit_in_byte
+            # LSB in LE = MSB_le - bit_length + 1
+            msb_le = byte_idx * 8 + bit_in_byte
+            lsb = msb_le - signal.bit_length + 1
             mask = (1 << signal.bit_length) - 1
-            raw = (data_int >> lsb_linear) & mask
+            raw = (data_int >> lsb) & mask
 
         # Sign extension for signed signals
         if signal.value_type == "-" and signal.bit_length > 0:

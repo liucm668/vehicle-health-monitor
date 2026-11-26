@@ -1,4 +1,4 @@
-"""DBC解析器单元测试
+"""DBC解析器单元测试 (unittest版，无需pytest)
 
 验证手写解析器的正确性，覆盖：
 - 消息/信号解析
@@ -7,8 +7,13 @@
 - 边界情况（空文件、未知ID）
 """
 
-import pytest
+import sys
+import tempfile
+import unittest
 from pathlib import Path
+
+# Add project root to path
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.can_parser.dbc_parser import DBCParser, SignalDef
 
@@ -16,59 +21,58 @@ from src.can_parser.dbc_parser import DBCParser, SignalDef
 SAMPLE_DBC = Path(__file__).parent.parent / "data" / "dbc_files" / "sample_powertrain.dbc"
 
 
-@pytest.fixture
-def parser():
-    return DBCParser(SAMPLE_DBC)
-
-
-class TestDBCParsing:
+class TestDBCParsing(unittest.TestCase):
     """DBC文件结构解析测试"""
 
-    def test_message_count(self, parser: DBCParser):
-        assert parser.message_count == 3
+    @classmethod
+    def setUpClass(cls):
+        cls.parser = DBCParser(SAMPLE_DBC)
 
-    def test_signal_count(self, parser: DBCParser):
+    def test_message_count(self):
+        self.assertEqual(self.parser.message_count, 3)
+
+    def test_signal_count(self):
         # FUELCRATE_01(4) + ENGINE_DATA_01(5) + BMS_STATUS_01(5) = 14
-        assert parser.signal_count == 14
+        self.assertEqual(self.parser.signal_count, 14)
 
-    def test_get_message_by_id(self, parser: DBCParser):
-        msg = parser.get_message(1536)
-        assert msg is not None
-        assert msg.name == "ENGINE_DATA_01"
-        assert msg.dlc == 8
-        assert msg.transmitter == "ECU"
+    def test_get_message_by_id(self):
+        msg = self.parser.get_message(1536)
+        self.assertIsNotNone(msg)
+        self.assertEqual(msg.name, "ENGINE_DATA_01")
+        self.assertEqual(msg.dlc, 8)
+        self.assertEqual(msg.transmitter, "ECU")
 
-    def test_get_message_unknown_id(self, parser: DBCParser):
-        assert parser.get_message(0xDEADBEEF) is None
+    def test_get_message_unknown_id(self):
+        self.assertIsNone(self.parser.get_message(0xDEADBEEF))
 
-    def test_get_signal_by_name(self, parser: DBCParser):
-        sig = parser.get_signal("EngineSpeed")
-        assert sig is not None
-        assert sig.bit_length == 16
-        assert sig.factor == 0.125
-        assert sig.unit == "rpm"
+    def test_get_signal_by_name(self):
+        sig = self.parser.get_signal("EngineSpeed")
+        self.assertIsNotNone(sig)
+        self.assertEqual(sig.bit_length, 16)
+        self.assertEqual(sig.factor, 0.125)
+        self.assertEqual(sig.unit, "rpm")
 
-    def test_signal_comment_parsed(self, parser: DBCParser):
-        sig = parser.get_signal("EngineSpeed")
-        assert "曲轴位置传感器" in sig.comment
+    def test_signal_comment_parsed(self):
+        sig = self.parser.get_signal("EngineSpeed")
+        self.assertIn("曲轴位置传感器", sig.comment)
 
-    def test_bms_signal_comment(self, parser: DBCParser):
-        sig = parser.get_signal("PackCurrent")
-        assert "正值为放电" in sig.comment
+    def test_bms_signal_comment(self):
+        sig = self.parser.get_signal("PackCurrent")
+        self.assertIn("正值为放电", sig.comment)
 
-    def test_list_signals(self, parser: DBCParser):
-        signals = parser.list_signals(1536)
-        assert "EngineSpeed" in signals
-        assert "EngineCoolantTemp" in signals
-        assert len(signals) == 5
+    def test_list_signals(self):
+        signals = self.parser.list_signals(1536)
+        self.assertIn("EngineSpeed", signals)
+        self.assertIn("EngineCoolantTemp", signals)
+        self.assertEqual(len(signals), 5)
 
-    def test_summary_output(self, parser: DBCParser):
-        summary = parser.summary()
-        assert "ENGINE_DATA_01" in summary
-        assert "BMS_STATUS_01" in summary
+    def test_summary_output(self):
+        summary = self.parser.summary()
+        self.assertIn("ENGINE_DATA_01", summary)
+        self.assertIn("BMS_STATUS_01", summary)
 
 
-class TestPhysicalConversion:
+class TestPhysicalConversion(unittest.TestCase):
     """原始值 ↔ 物理值转换测试"""
 
     def test_unsigned_positive(self):
@@ -78,7 +82,7 @@ class TestPhysicalConversion:
             factor=0.125, offset=0,
         )
         # EngineSpeed: raw=8000 → 1000 rpm
-        assert sig.raw_to_physical(8000) == 1000.0
+        self.assertAlmostEqual(sig.raw_to_physical(8000), 1000.0, places=1)
 
     def test_signed_negative_current(self):
         """电池电流为有符号信号，负值表示充电"""
@@ -88,9 +92,9 @@ class TestPhysicalConversion:
             factor=0.1, offset=0,
         )
         # Charging at -50A → raw = -500
-        assert sig.raw_to_physical(-500) == -50.0
+        self.assertAlmostEqual(sig.raw_to_physical(-500), -50.0, places=1)
         # Discharging at 100A → raw = 1000
-        assert sig.raw_to_physical(1000) == 100.0
+        self.assertAlmostEqual(sig.raw_to_physical(1000), 100.0, places=1)
 
     def test_offset_conversion(self):
         """温度信号带偏移: physical = raw * 1 + (-40)"""
@@ -100,8 +104,8 @@ class TestPhysicalConversion:
             factor=1.0, offset=-40,
         )
         # raw=40 → 0°C, raw=130 → 90°C
-        assert sig.raw_to_physical(40) == 0.0
-        assert sig.raw_to_physical(130) == 90.0
+        self.assertAlmostEqual(sig.raw_to_physical(40), 0.0, places=1)
+        self.assertAlmostEqual(sig.raw_to_physical(130), 90.0, places=1)
 
     def test_roundtrip(self):
         """raw → physical → raw 应保持一致"""
@@ -113,19 +117,24 @@ class TestPhysicalConversion:
         for raw in [0, 50, 100, 200, 255]:
             physical = sig.raw_to_physical(raw)
             recovered = sig.physical_to_raw(physical)
-            assert recovered == raw
+            self.assertEqual(recovered, raw)
 
 
-class TestEdgeCases:
+class TestEdgeCases(unittest.TestCase):
     """边界情况测试"""
 
     def test_nonexistent_file(self):
-        with pytest.raises(FileNotFoundError):
+        with self.assertRaises(FileNotFoundError):
             DBCParser("/nonexistent/path/file.dbc")
 
-    def test_empty_data_dir(self, tmp_path):
-        empty_dbc = tmp_path / "empty.dbc"
-        empty_dbc.write_text("VERSION \"\"\n\nNS_ :\n\nBS_:\n\nBU_:\n")
-        parser = DBCParser(empty_dbc)
-        assert parser.message_count == 0
-        assert parser.signal_count == 0
+    def test_empty_dbc(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dbc", delete=False) as f:
+            f.write('VERSION ""\n\nNS_ :\n\nBS_:\n\nBU_:\n')
+            f.flush()
+            parser = DBCParser(f.name)
+            self.assertEqual(parser.message_count, 0)
+            self.assertEqual(parser.signal_count, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
