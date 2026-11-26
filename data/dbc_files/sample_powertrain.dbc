@@ -1,0 +1,34 @@
+VERSION ""
+
+NS_ :
+
+BS_: 500000
+
+BU_: ECU TCU BMS VCU
+
+BO_ 1526 FUELCRATE_01: 8 ECU
+ SG_ FuelRate_Engine : 0|16@1+ (0.05,0) [0|3212.75] "L/h" TCU,VCU
+ SG_ FuelRate_Vehicle : 16|16@1+ (0.05,0) [0|3212.75] "L/h" TCU,VCU
+ SG_ FuelRate_AvgShortTerm : 32|16@1+ (0.05,0) [0|3212.75] "L/h" VCU
+ SG_ FuelRate_AvgLongTerm : 48|16@1+ (0.05,0) [0|3212.75] "L/h" VCU
+
+BO_ 1536 ENGINE_DATA_01: 8 ECU
+ SG_ EngineSpeed : 0|16@1+ (0.125,0) [0|8031.875] "rpm" TCU,BMS,VCU
+ SG_ ActualEngPctTorque : 16|8@1+ (1,-125) [-125|125] "%" TCU,VCU
+ SG_ EngineCoolantTemp : 24|8@1+ (1,-40) [-40|215] "degC" VCU
+ SG_ EngineOilPressure : 32|16@1+ (4,0) [0|262140] "kPa" VCU
+ SG_ EngineHours : 48|16@1+ (0.05,0) [0|3276.75] "h" VCU
+
+BO_ 394240000 BMS_STATUS_01: 8 BMS
+ SG_ PackVoltage : 0|16@1+ (0.1,0) [0|6553.5] "V" VCU
+ SG_ PackCurrent : 16|16@1- (0.1,0) [-3276.8|3276.7] "A" VCU
+ SG_ SOC_Display : 32|8@1+ (0.5,0) [0|127.5] "%" VCU
+ SG_ MaxCellVoltage : 40|12@1+ (0.001,0) [0|4.095] "V" VCU
+ SG_ MinCellVoltage : 52|12@1+ (0.001,0) [0|4.095] "V" VCU
+
+CM_ SG_ 1536 EngineSpeed "发动机转速，ECM通过曲轴位置传感器计算";
+CM_ SG_ 394240000 PackVoltage "动力电池包总电压，BMS采集所有串联模组电压之和";
+CM_ SG_ 394240000 PackCurrent "电池包电流，正值为放电，负值为充电";
+CM_ SG_ 394240000 SOC_Display "显示用SOC，经卡尔曼滤波修正后的估算值";
+
+VAL_ 394240000 SOC_Display 0 "Empty" 100 "Full" ;
