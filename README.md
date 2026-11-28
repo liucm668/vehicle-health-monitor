@@ -4,7 +4,8 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Status](https://img.shields.io/badge/Status-P1%20In%20Progress-orange)]()
+[![Tests](https://img.shields.io/badge/Tests-112%20passing-brightgreen)]()
+[![Status](https://img.shields.io/badge/Status-P5%20Complete-blue)]()
 
 ## 📋 项目概述
 
@@ -23,10 +24,11 @@
 ```
 
 ### 核心能力
-- **CAN数据解析**: 手写DBC解析引擎，支持SAE J1939协议、多帧传输、信号物理值转换
-- **时序数据管道**: MQTT实时传输 + TimescaleDB存储，支撑10Hz级车载数据采集
-- **AI异常检测**: 基于车辆领域知识的特征工程 + Isolation Forest无监督异常检测
-- **UDS诊断集成**: ISO 14229标准诊断服务，DTC故障码与ML预警结果关联映射
+- **CAN数据解析**: 手写DBC解析引擎，支持SAE J1939协议、大小端位提取、信号物理值转换
+- **时序数据管道**: InProcessBroker消息队列 + SQLite WAL存储，零外部依赖的数据采集链路
+- **AI异常检测**: GB/T 38661规则引擎 + 滑动窗口特征工程 + Isolation Forest融合评分
+- **UDS诊断协议**: ISO 14229完整实现（7个核心服务），会话状态机 + DTC状态位掩码 + 安全访问
+- **可视化看板**: Streamlit实时监控面板，信号波形 + 异常趋势 + 告警分析一体化展示
 
 ## 🎯 对标岗位
 
@@ -42,17 +44,39 @@
 vehicle-health-monitor/
 ├── src/
 │   ├── can_parser/          # P1: CAN总线数据解析
-│   │   ├── dbc_parser.py    # 手写DBC解析引擎
-│   │   └── can_decoder.py   # 报文解码器（位提取+物理值转换）
+│   │   ├── dbc_parser.py    # 手写DBC解析引擎 (BO_/SG_/CM_/VAL_)
+│   │   └── can_decoder.py   # 报文解码器（LE位提取 + 物理值转换）
+│   ├── can_capture/         # P1: CAN实时采集
+│   │   ├── virtual_ecu.py   # 虚拟ECU仿真器（5工况 + 3故障注入）
+│   │   ├── log_replayer.py  # CSV/Parquet日志回放
+│   │   └── log_writer.py    # 带轮转的CAN日志记录器
 │   ├── data_pipeline/       # P2: 数据采集与存储管道
+│   │   ├── mqtt_bridge.py   # InProcessBroker消息队列（主题通配符匹配）
+│   │   ├── time_series_store.py  # SQLite WAL时序存储（批量写入+周期刷新）
+│   │   ├── query_api.py     # 信号查询API（时间/信号/车辆多维过滤）
+│   │   └── pipeline_orchestrator.py  # CAN→MQTT→Store管道编排
 │   ├── anomaly_detection/   # P3: AI异常检测
-│   └── diagnostics/         # P4: UDS诊断集成
-├── tests/                   # 单元测试
-├── data/
-│   ├── dbc_files/           # DBC通信矩阵文件
-│   └── sample_can_logs/     # 示例CAN日志
-├── docs/                    # 技术文档与设计笔记
-├── scripts/                 # 工具脚本
+│   │   ├── rule_engine.py   # GB/T 38661规则引擎（阈值/变化率/一致性）
+│   │   ├── feature_engine.py # O(1)滑动窗口特征工程（8维特征）
+│   │   ├── ml_detector.py   # Isolation Forest无监督检测
+│   │   └── anomaly_scorer.py # 规则+ML融合评分（WARNING/CRITICAL分级）
+│   └── uds_protocol/        # P5: UDS诊断协议 (ISO 14229)
+│       ├── constants.py     # SID/NRC/Session/DTC枚举定义
+│       ├── message.py       # UDS消息序列化/反序列化
+│       ├── session_manager.py # 会话状态机（Default/Extended/Programming）
+│       ├── dtc_store.py     # DTC存储 + 状态位掩码过滤
+│       ├── services.py      # 7个UDS服务处理器
+│       ├── ecu_simulator.py # ECU仿真器（无需真实硬件）
+│       └── uds_client.py    # 高层诊断API
+├── dashboard/
+│   └── app.py               # Streamlit实时监控面板（v0.3 含AI异常分析）
+├── tests/                   # 单元测试 (112 tests)
+├── data/dbc_files/          # DBC通信矩阵文件
+├── scripts/                 # 演示脚本
+│   ├── can_capture.py       # CAN采集CLI工具
+│   ├── data_pipeline_demo.py # 端到端数据管道演示
+│   ├── anomaly_detection_demo.py # AI异常检测演示
+│   └── uds_demo.py          # UDS诊断流程演示
 └── pyproject.toml           # Python项目配置
 ```
 
@@ -67,33 +91,58 @@ cd vehicle-health-monitor
 python -m venv .venv
 source .venv/bin/activate  # Linux/Mac
 # .venv\Scripts\activate   # Windows
-pip install -e ".[dev]"
 
-# 3. 运行测试
-pytest tests/ -v
+# 3. 运行全部测试 (112 tests, ~29s)
+python -m unittest discover -s tests -p "test_*.py" -v
 
-# 4. 试用DBC解析器
-python -c "
-from src.can_parser import DBCParser
-parser = DBCParser('data/dbc_files/sample_powertrain.dbc')
-print(parser.summary())
-"
+# 4. 运行演示脚本
+python scripts/can_capture.py --source virtual --scenario mixed --duration 5
+python scripts/data_pipeline_demo.py
+python scripts/anomaly_detection_demo.py
+python scripts/uds_demo.py
+
+# 5. 启动Streamlit看板 (需要 pip install streamlit pandas)
+streamlit run dashboard/app.py
 ```
 
 ## 📅 开发路线
 
-| 阶段 | 内容 | 周期 | 状态 |
-|------|------|------|------|
-| **P1** | CAN数据采集：DBC解析 + 报文解码 + 单元测试 | 3周 | 🔨 进行中 |
-| P2 | 数据平台：MQTT管道 + TimescaleDB + Grafana看板 | 3周 | ⏳ 计划中 |
-| P3 | AI异常检测：领域特征工程 + 模型训练 + 评估 | 4周 | ⏳ 计划中 |
-| P4 | 诊断集成：UDS服务 + DTC映射 + 诊断报告 | 3周 | ⏳ 计划中 |
+| 阶段 | 内容 | 测试数 | 状态 |
+|------|------|--------|------|
+| **P1** | CAN数据采集：DBC解析 + 报文解码 + VirtualECU仿真 | 31 | ✅ 完成 |
+| **P2** | 数据平台：消息队列 + SQLite时序存储 + 查询API | 20 | ✅ 完成 |
+| **P3** | AI异常检测：规则引擎 + 特征工程 + Isolation Forest | 22 | ✅ 完成 |
+| **P4** | Dashboard集成：Streamlit看板 + 管道自动告警 | 5 | ✅ 完成 |
+| **P5** | UDS诊断协议：ISO 14229服务 + 会话管理 + DTC | 34 | ✅ 完成 |
+| P6 | OBD-II实车对接 + 云端部署（可选扩展） | - | ⏳ 计划中 |
+
+### 测试统计
+```
+python -m unittest discover -s tests -p "test_*.py"
+# Ran 112 tests in ~29s — OK (skipped=5)
+```
+
+## 💼 简历撰写要点
+
+### P5 UDS诊断协议（面试高频考点）
+- **ISO 14229合规实现**：手写7个核心UDS服务，非调用python-uds/canopen库
+- **会话状态机**：Default→Extended→Programming三级会话切换 + 超时自动复位
+- **DTC故障码管理**：GB/T 38661状态位掩码（TEST_FAILED/PENDING/CONFIRMED等8位）
+- **安全访问机制**：Seed-Key算法 + 会话权限校验（防止未授权清除DTC）
+- **NRC负响应码**：正确使用 conditionsNotCorrect/serviceNotSupported/subFunctionNotSupported
+
+### 项目整体亮点
+- **零外部依赖设计**：InProcessBroker替代MQTT、SQLite替代TSDB，展示架构权衡能力
+- **端到端数据链路**：VirtualECU → CAN解码 → MQTT → 时序存储 → AI检测 → Dashboard
+- **112个单元测试**：覆盖解析器、管道、AI模型、UDS协议全链路
+- **车辆工程视角**：DBC/SAE J1939/GB/T 38661/ISO 14229标准驱动开发
 
 ## 📚 技术参考
 
+- ISO 14229-1: Unified Diagnostic Services (UDS) — Application Layer
+- ISO 11898-1/2: Controller Area Network (CAN) — Data Link Layer & Physical Signalling
 - SAE J1939-71: Application Layer for Heavy-Duty Vehicles
-- ISO 14229 (UDS): Unified Diagnostic Services
-- ISO 11898: Controller Area Network (CAN)
+- GB/T 38661-2020: 电动汽车用电池管理系统技术条件
 - GB/T 32960: 电动汽车远程服务与管理系统技术规范
 - 《汽车电子控制技术》(机械工业出版社)
 - *Battery Management Systems* by Davide Andrea
