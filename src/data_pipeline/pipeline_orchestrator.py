@@ -1,11 +1,14 @@
 """数据管道编排器
 
-将 CAN采集 → MQTT发布 → 订阅存储 串联为完整数据流。
+将 CAN采集 → MQTT发布 → 异常检测 → 订阅存储 串联为完整数据流。
+
+P4升级: 集成异常检测模块，每帧数据自动经过规则引擎+特征工程→融合评分→告警写入。
 
 典型用法:
     broker = InProcessBroker()
     store = TimeSeriesStore("data/timeseries.db")
     pipeline = PipelineOrchestrator(broker, store, vehicle_id="veh001")
+    pipeline.enable_anomaly_detection()  # 可选: 启用异常检测
     pipeline.start()
     # ... CAN采集循环中调用 pipeline.on_decoded_frame(...) ...
     pipeline.stop()
@@ -25,8 +28,10 @@ class PipelineOrchestrator:
 
     职责:
     1. 接收解码后的CAN帧数据，通过MQTT发布
-    2. 订阅MQTT消息，写入时序存储
-    3. 管理broker/store生命周期
+    2. (P4) 对每个信号执行异常检测(规则引擎+特征工程)
+    3. 订阅MQTT消息，写入时序存储
+    4. 异常告警自动写入alerts表
+    5. 管理broker/store生命周期
     """
 
     def __init__(
@@ -42,6 +47,47 @@ class PipelineOrchestrator:
         self.publisher = MqttPublisher(self.broker, vehicle_id=vehicle_id)
         self._subscriber: Optional[MqttSubscriber] = None
         self._started = False
+
+        # P4: Anomaly detection components (lazy init)
+        self._rule_engine = None
+        self._feature_engine = None
+        self._scorer = None
+        self._anomaly_enabled = False
+        self._anomaly_stats = {"evaluated": 0, "warnings": 0, "criticals": 0}
+
+    def enable_anomaly_detection(
+        self,
+        rule_engine=None,
+        feature_engine=None,
+        scorer=None,
+    ) -> None:
+        """启用异常检测 (P4)
+
+        Args:
+            rule_engine: 自定义RuleEngine实例，默认使用BMS标准规则集
+            feature_engine: 自定义SlidingWindowFeatureEngine，默认window=30/step=10
+            scorer: 自定义AnomalyScorer，默认rule_weight=0.6/ml_weight=0.4
+        """
+        from anomaly_detection.rule_engine import RuleEngine, ThresholdRule, RateOfChangeRule
+        from anomaly_detection.feature_engine import SlidingWindowFeatureEngine
+        from anomaly_detection.anomaly_scorer import AnomalyScorer
+
+        if rule_engine is None:
+            rule_engine = RuleEngine()
+            # BMS标准规则 (GB/T 38661)
+            rule_engine.add_rule(ThresholdRule("MaxCellVoltage", upper=4.2))
+            rule_engine.add_rule(ThresholdRule("MinCellVoltage", lower=2.5))
+            rule_engine.add_rule(ThresholdRule("PackVoltage", lower=240.0, upper=440.0))
+            rule_engine.add_rule(ThresholdRule("SOC_Display", lower=0.0, upper=100.0))
+            rule_engine.add_rule(ThresholdRule("BatteryTemp", upper=55.0))
+            rule_engine.add_rule(RateOfChangeRule("SOC_Display", max_rate=5.0))
+            rule_engine.add_rule(RateOfChangeRule("PackVoltage", max_rate=200.0))
+
+        self._rule_engine = rule_engine
+        self._feature_engine = feature_engine or SlidingWindowFeatureEngine(window_size=30, step_size=10)
+        self._scorer = scorer or AnomalyScorer(rule_weight=0.6, ml_weight=0.4)
+        self._anomaly_enabled = True
+        self._anomaly_stats = {"evaluated": 0, "warnings": 0, "criticals": 0}
 
     def start(self) -> None:
         """启动管道: 开启broker、store、注册订阅"""
@@ -100,7 +146,7 @@ class PipelineOrchestrator:
         self.publisher.publish_alert(alert_type, details, severity)
 
     def _on_decoded_message(self, msg: MqttMessage) -> None:
-        """MQTT回调: 将解码数据写入时序存储"""
+        """MQTT回调: 将解码数据写入时序存储 + 异常检测(P4)"""
         payload = msg.payload
         ts = payload.get("timestamp", time.time())
         msg_name = payload.get("message_name", "UNKNOWN")
@@ -111,6 +157,8 @@ class PipelineOrchestrator:
             value = sig_data.get("value", 0.0)
             unit = sig_data.get("unit", "")
             raw = sig_data.get("raw", 0)
+
+            # Write to time series store
             self.store.insert_signal(
                 timestamp=ts,
                 vehicle_id=vid,
@@ -119,6 +167,41 @@ class PipelineOrchestrator:
                 value=value,
                 unit=unit,
                 raw_value=raw,
+            )
+
+            # P4: Anomaly detection
+            if self._anomaly_enabled:
+                self._run_anomaly_detection(sig_name, value, ts, vid)
+
+    def _run_anomaly_detection(self, signal_name: str, value: float, timestamp: float, vehicle_id: str) -> None:
+        """对单个信号执行异常检测并写入告警"""
+        from anomaly_detection.anomaly_scorer import AlertLevel
+
+        self._anomaly_stats["evaluated"] += 1
+
+        # Rule-based detection
+        rule_results = self._rule_engine.evaluate(signal_name, value, timestamp)
+
+        # Feature engineering (for future ML integration)
+        self._feature_engine.update(signal_name, value, timestamp)
+
+        # Fuse scores (ML score=None for now, can be added later)
+        fused = self._scorer.fuse(signal_name, timestamp, rule_results, ml_score=None)
+
+        if fused.is_anomalous:
+            severity = fused.alert_level.value  # "warning" or "critical"
+            self._anomaly_stats[f"{severity}s"] = self._anomaly_stats.get(f"{severity}s", 0) + 1
+
+            # Write alert to store via MQTT
+            self.publisher.publish_alert(
+                alert_type=f"anomaly_{signal_name}",
+                details={
+                    "signal": signal_name,
+                    "score": fused.final_score,
+                    "reasons": fused.reasons,
+                    "value": value,
+                },
+                severity=severity,
             )
 
     def _on_alert_message(self, msg: MqttMessage) -> None:
@@ -134,12 +217,15 @@ class PipelineOrchestrator:
 
     @property
     def stats(self) -> dict:
-        return {
+        result = {
             "publisher_messages": self.publisher.messages_published,
             "subscriber_messages": self._subscriber.messages_received if self._subscriber else 0,
             "store": self.store.stats,
             "broker": self.broker.stats if isinstance(self.broker, InProcessBroker) else {},
         }
+        if self._anomaly_enabled:
+            result["anomaly_detection"] = dict(self._anomaly_stats)
+        return result
 
     def __enter__(self):
         self.start()

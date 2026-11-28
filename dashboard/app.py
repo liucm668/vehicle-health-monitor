@@ -5,6 +5,7 @@
 功能:
 - 实时信号波形图 (支持多信号叠加)
 - 统计面板 (min/max/avg/采样数)
+- 🆕 P4 异常检测分析面板 (告警统计/规则命中分布/异常分数趋势)
 - 告警时间线
 - 数据导出 (CSV/Parquet)
 - 信号选择器 (动态加载可用信号列表)
@@ -71,7 +72,7 @@ if auto_refresh:
 
 # ─── Main Content ─────────────────────────────────────────────
 st.title("🚗 车辆健康监控平台")
-st.caption("CAN总线数据采集 · 时序存储 · 实时可视化 | Vehicle Health Monitor v0.2")
+st.caption("CAN总线数据采集 · 时序存储 · AI异常检测 · 实时可视化 | Vehicle Health Monitor v0.3")
 
 # Initialize query API
 try:
@@ -149,21 +150,128 @@ if selected_signals:
     except ImportError:
         st.warning("需要安装 pandas 以显示波形图: `pip install pandas`")
 
-# ─── Alerts Panel ─────────────────────────────────────────────
-st.subheader("🚨 告警记录")
+# ─── P4: Anomaly Detection Analytics Panel ────────────────────
+st.subheader("🧠 AI异常检测分析")
 
-alerts = api.query_alerts(limit=20)
+all_alerts = api.query_alerts(limit=10000)
 
-if alerts:
-    for alert in alerts:
+if all_alerts:
+    # --- Metrics Row ---
+    total_alerts = len(all_alerts)
+    critical_alerts = [a for a in all_alerts if a.get("severity") == "critical"]
+    warning_alerts = [a for a in all_alerts if a.get("severity") == "warning"]
+
+    cols = st.columns(4)
+    with cols[0]:
+        st.metric("总告警数", total_alerts)
+    with cols[1]:
+        st.metric("🔴 CRITICAL", len(critical_alerts), delta_color="inverse")
+    with cols[2]:
+        st.metric("🟡 WARNING", len(warning_alerts))
+    with cols[3]:
+        # Unique signals with anomalies
+        anomaly_signals = set()
+        for a in all_alerts:
+            details = a.get("details", {})
+            if isinstance(details, dict):
+                sig = details.get("signal", "")
+                if sig:
+                    anomaly_signals.add(sig)
+        st.metric("异常信号种类", len(anomaly_signals))
+
+    # --- Rule Hit Distribution (from alert_type) ---
+    st.markdown("**规则命中分布**")
+    try:
+        import pandas as pd
+        from collections import Counter
+
+        alert_types = [a.get("alert_type", "unknown") for a in all_alerts]
+        type_counts = Counter(alert_types)
+
+        if type_counts:
+            dist_df = pd.DataFrame({
+                "告警类型": list(type_counts.keys()),
+                "次数": list(type_counts.values()),
+            }).sort_values("次数", ascending=False)
+            st.bar_chart(dist_df.set_index("告警类型"), use_container_width=True)
+    except ImportError:
+        st.info("安装 pandas 以显示图表")
+
+    # --- Anomaly Score Trend ---
+    st.markdown("**异常分数趋势**")
+    try:
+        import pandas as pd
+
+        score_data = []
+        for a in all_alerts:
+            details = a.get("details", {})
+            if isinstance(details, dict) and "score" in details:
+                score_data.append({
+                    "timestamp": a["timestamp"],
+                    "score": details["score"],
+                    "severity": a.get("severity", "unknown"),
+                })
+
+        if score_data:
+            score_df = pd.DataFrame(score_data).sort_values("timestamp")
+            score_df["time_label"] = score_df["timestamp"].apply(
+                lambda t: time.strftime("%H:%M:%S", time.localtime(t))
+            )
+            pivot_score = score_df.pivot_table(index="time_label", columns="severity", values="score", aggfunc="mean")
+            st.line_chart(pivot_score, use_container_width=True)
+        else:
+            st.info("告警数据中无异常分数信息")
+    except ImportError:
+        st.info("安装 pandas 以显示趋势图")
+
+    # --- Top Anomalous Signals ---
+    st.markdown("**高频异常信号 TOP5**")
+    try:
+        import pandas as pd
+
+        signal_counts = Counter()
+        for a in all_alerts:
+            details = a.get("details", {})
+            if isinstance(details, dict):
+                sig = details.get("signal", a.get("alert_type", "?"))
+                signal_counts[sig] += 1
+
+        if signal_counts:
+            top5 = signal_counts.most_common(5)
+            top_df = pd.DataFrame({"信号": [t[0] for t in top5], "告警次数": [t[1] for t in top5]})
+            st.table(top_df)
+    except ImportError:
+        pass
+
+else:
+    st.success("✅ 暂无异常告警 — 所有检测通过")
+
+# ─── Alerts Detail Panel ──────────────────────────────────────
+st.subheader("🚨 告警详情 (最近20条)")
+
+recent_alerts = all_alerts[:20] if all_alerts else []
+
+if recent_alerts:
+    for alert in recent_alerts:
         severity = alert.get("severity", "info")
         css_class = f"alert-{severity}" if severity in ("critical", "warning", "info") else "alert-info"
         ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(alert["timestamp"]))
 
         icon = {"critical": "🔴", "warning": "🟡", "info": "🟢"}.get(severity, "⚪")
+        details = alert.get("details", {})
+        # Format details nicely
+        if isinstance(details, dict):
+            reasons = details.get("reasons", [])
+            score = details.get("score", "")
+            detail_str = f"score={score}" if score else ""
+            if reasons:
+                detail_str += f" | {'; '.join(reasons[:2])}"
+        else:
+            detail_str = str(details)
+
         st.markdown(
             f'<div class="{css_class}">{icon} <b>[{ts_str}]</b> '
-            f'{alert["alert_type"]} ({severity}): {alert.get("details", {})}</div>',
+            f'{alert["alert_type"]} ({severity}): {detail_str}</div>',
             unsafe_allow_html=True,
         )
 else:
@@ -199,10 +307,10 @@ with col2:
 # ─── Footer ───────────────────────────────────────────────────
 st.divider()
 st.caption(
-    "🛠️ Vehicle Health Monitor P2 | "
+    "🛠️ Vehicle Health Monitor P4 | "
     f"数据库: {db_path} | "
     f"可用信号: {len(signal_options)} | "
-    "Powered by SQLite + Streamlit"
+    "CAN解析 + 数据管道 + AI异常检测 | Powered by SQLite + Streamlit"
 )
 
 api.close()

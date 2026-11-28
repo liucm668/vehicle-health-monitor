@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""P2 数据管道端到端演示
+"""P2+P4 数据管道端到端演示 (含AI异常检测)
 
-将P1虚拟ECU采集 → MQTT发布 → 时序存储 → 查询验证 串联为完整流程。
+将P1虚拟ECU采集 → P3异常检测 → P2 MQTT发布 → 时序存储 → 查询验证 串联为完整流程。
 
 用法:
-    python scripts/data_pipeline_demo.py                  # 默认运行15秒
+    python scripts/data_pipeline_demo.py                  # 默认运行15秒 (含异常检测)
     python scripts/data_pipeline_demo.py --duration 30    # 运行30秒
-    python scripts/data_pipeline_demo.py --fault          # 注入故障
+    python scripts/data_pipeline_demo.py --fault          # 额外注入过压故障
+    python scripts/data_pipeline_demo.py --no-anomaly     # 禁用异常检测
 
 运行后可启动看板查看数据:
     streamlit run dashboard/app.py
@@ -36,10 +37,11 @@ def main():
     parser.add_argument("--fault-after", type=float, default=5.0, help="故障注入延迟(秒)")
     parser.add_argument("--db-path", default="data/timeseries.db", help="数据库路径")
     parser.add_argument("--sample-interval", type=float, default=0.1, help="采样间隔(秒)")
+    parser.add_argument("--no-anomaly", action="store_true", help="禁用AI异常检测")
     args = parser.parse_args()
 
     print("=" * 60)
-    print("🚗 车辆健康监控平台 - P2 数据管道演示")
+    print("🚗 车辆健康监控平台 - P4 数据管道 + AI异常检测演示")
     print("=" * 60)
 
     # 1. 初始化DBC解析器和解码器
@@ -53,9 +55,16 @@ def main():
     ecu.open()
     print(f"✅ 虚拟ECU启动: 场景={args.scenario}")
 
-    # 3. 初始化数据管道
+    # 3. 初始化数据管道 + P4异常检测
     pipeline = PipelineOrchestrator(vehicle_id="demo_veh001")
     pipeline.store.db_path = Path(args.db_path)
+
+    if not args.no_anomaly:
+        pipeline.enable_anomaly_detection()
+        print("✅ AI异常检测已启用 (7条BMS规则 + 滑动窗口特征工程)")
+    else:
+        print("ℹ️  AI异常检测已禁用")
+
     pipeline.start()
     print(f"✅ 数据管道启动: DB={args.db_path}")
 
@@ -73,7 +82,7 @@ def main():
 
             # 故障注入
             if args.fault and not fault_injected and elapsed >= args.fault_after:
-                ecu.inject_fault("cell_overvolt")
+                ecu._inject_fault()
                 pipeline.on_alert(
                     alert_type="cell_overvolt",
                     details={"message": "电芯过压告警触发", "elapsed_sec": round(elapsed, 1)},
@@ -116,6 +125,9 @@ def main():
     print(f"   MQTT发布: {stats['publisher_messages']}")
     print(f"   MQTT接收: {stats['subscriber_messages']}")
     print(f"   Flush次数: {stats['store']['flush_count']}")
+    if "anomaly_detection" in stats:
+        ad = stats["anomaly_detection"]
+        print(f"   🧠 异常检测: 评估={ad['evaluated']}, WARNING={ad.get('warnings', 0)}, CRITICAL={ad.get('criticals', 0)}")
     print(f"   数据库: {args.db_path}")
 
     # 7. 查询验证
