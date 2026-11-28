@@ -55,3 +55,8 @@ Thumbs.db
 .pytest_cache/
 .coverage
 htmlcov/
+data/_test_output/
+data/*.db
+data/raw/
+__pycache__/
+*.pyc
