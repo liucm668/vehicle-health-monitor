@@ -2,28 +2,14 @@
 __pycache__/
 *.py[cod]
 *$py.class
-*.so
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
 *.egg-info/
-.installed.cfg
+dist/
+build/
 *.egg
 
-# Virtual environments
+# Virtual environment
 .venv/
 venv/
-ENV/
 env/
 
 # IDE
@@ -31,32 +17,17 @@ env/
 .idea/
 *.swp
 *.swo
-*~
-
-# Data & logs (keep structure, ignore content)
-data/raw/
-data/processed/
-logs/
-*.csv
-*.parquet
-*.db
-!data/sample_can_logs/.gitkeep
-!data/dbc_files/.gitkeep
 
 # OS
-.DS_Store
 Thumbs.db
+.DS_Store
 
-# Environment
-.env
-.env.local
-
-# Testing
-.pytest_cache/
-.coverage
-htmlcov/
+# Project specific
+data/timeseries.db
+data/timeseries.db-wal
+data/timeseries.db-shm
 data/_test_output/
-data/*.db
-data/raw/
-__pycache__/
-*.pyc
+*.log
+
+# Streamlit
+.streamlit/secrets.toml
