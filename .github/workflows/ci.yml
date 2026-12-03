@@ -27,12 +27,22 @@ jobs:
           python -m pip install --upgrade pip
           pip install coverage
 
+      - name: Debug environment
+        run: |
+          echo "PWD: $(pwd)"
+          echo "GITHUB_WORKSPACE: $GITHUB_WORKSPACE"
+          ls -la
+          ls -la tests/ || echo "tests/ not found"
+          ls -la src/ || echo "src/ not found"
+          ls -la data/ || echo "data/ not found"
+          python -c "import sys; print('Python:', sys.version); print('Path:', sys.path)"
+
       - name: Run tests
         env:
           PYTHONIOENCODING: utf-8
         run: |
           mkdir -p data/_test_output
-          python -m unittest discover -s tests -p "test_*.py" -v
+          python -m unittest discover -s tests -p "test_*.py" -v 2>&1 || { echo "EXIT CODE: $?"; python -m unittest discover -s tests -p "test_*.py" 2>&1 | tail -30; exit 1; }
 
       - name: Run coverage (non-blocking)
         if: always()
