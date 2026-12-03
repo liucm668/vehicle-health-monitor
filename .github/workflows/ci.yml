@@ -29,7 +29,6 @@ jobs:
       - name: Run tests with coverage
         working-directory: .
         env:
-          PYTHONPATH: src
           PYTHONIOENCODING: utf-8
         run: |
           coverage run --source=src -m unittest discover -s tests -p "test_*.py" -v
