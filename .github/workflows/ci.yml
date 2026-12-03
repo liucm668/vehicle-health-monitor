@@ -27,18 +27,24 @@ jobs:
           python -m pip install --upgrade pip
           pip install coverage
 
-      - name: Run tests with coverage
+      - name: Run tests
         env:
           PYTHONIOENCODING: utf-8
         run: |
-          cd $GITHUB_WORKSPACE
           mkdir -p data/_test_output
-          coverage run --source=src -m unittest discover -s tests -p "test_*.py" -v
-          coverage report --show-missing
-          coverage xml -o coverage.xml
+          python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Run coverage (non-blocking)
+        if: always()
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          coverage run --source=src -m unittest discover -s tests -p "test_*.py" || true
+          coverage report --show-missing || true
+          coverage xml -o coverage.xml || true
 
       - name: Upload coverage to Codecov
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12' && always()
         uses: codecov/codecov-action@v4
         with:
           file: ./coverage.xml
