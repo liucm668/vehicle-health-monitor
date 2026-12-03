@@ -2,10 +2,12 @@
 
 > **Vehicle Health Monitor** — 基于CAN总线实时数据采集、边缘端轻量AI异常检测与UDS诊断集成的车辆状态监控系统
 
+[![CI](https://github.com/liucm668/vehicle-health-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/liucm668/vehicle-health-monitor/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![Tests](https://img.shields.io/badge/Tests-112%20passing-brightgreen)]()
-[![Status](https://img.shields.io/badge/Status-P5%20Complete-blue)]()
+[![Coverage](https://codecov.io/gh/liucm668/vehicle-health-monitor/branch/main/graph/badge.svg)](https://codecov.io/gh/liucm668/vehicle-health-monitor)
+[![Status](https://img.shields.io/badge/Status-P6%20CI%2FCD-blue)]()
 
 ## 📋 项目概述
 
