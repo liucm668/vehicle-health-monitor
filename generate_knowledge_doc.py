@@ -2,10 +2,10 @@
 
 import os
 import re
+
 from docx import Document
-from docx.shared import Pt, Inches, RGBColor
-from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
+from docx.shared import Inches, Pt, RGBColor
 
 
 def set_run_font(run, name_ascii="Consolas", name_east_asia="微软雅黑", size=None):
@@ -34,7 +34,7 @@ def add_code_block(doc, code_text):
         qn("w:fill"): "F5F5F5",
     })
     p._element.get_or_add_pPr().append(shd)
-    
+
     run = p.add_run(code_text)
     set_run_font(run, "Consolas", "Consolas", 9)
     run.font.color.rgb = RGBColor(0x33, 0x33, 0x33)
@@ -51,7 +51,7 @@ def add_table_from_rows(doc, header, rows):
         valid_rows = [[r[ci] if ci < len(r) else "" for ci in range(ncols)] for r in rows]
     table = doc.add_table(rows=1 + len(valid_rows), cols=ncols)
     table.style = "Light Grid Accent 1"
-    
+
     # Header row
     for i, h in enumerate(header):
         cell = table.rows[0].cells[i]
@@ -59,7 +59,7 @@ def add_table_from_rows(doc, header, rows):
         run = cell.paragraphs[0].add_run(h)
         run.bold = True
         set_run_font(run, "Calibri", "微软雅黑", 10)
-    
+
     # Data rows
     for ri, row in enumerate(valid_rows):
         for ci in range(ncols):
@@ -72,34 +72,34 @@ def add_table_from_rows(doc, header, rows):
 
 def parse_and_build(md_path, docx_path):
     """Parse markdown and build Word document."""
-    with open(md_path, "r", encoding="utf-8") as f:
+    with open(md_path, encoding="utf-8") as f:
         lines = f.readlines()
-    
+
     doc = Document()
-    
+
     # Set default font
     style = doc.styles["Normal"]
     style.font.name = "Calibri"
     style.font.size = Pt(10.5)
     style._element.rPr.rFonts.set(qn("w:eastAsia"), "微软雅黑")
-    
+
     # Configure heading styles
     for level in range(1, 5):
         hs = doc.styles[f"Heading {level}"]
         hs.font.name = "Calibri"
         hs._element.rPr.rFonts.set(qn("w:eastAsia"), "微软雅黑")
         hs.font.color.rgb = RGBColor(0x1A, 0x47, 0x8A)
-    
+
     in_code_block = False
     code_buffer = []
     in_table = False
     table_header = []
     table_rows = []
-    
+
     i = 0
     while i < len(lines):
         line = lines[i].rstrip("\n")
-        
+
         # Code block toggle
         if line.strip().startswith("```"):
             if in_code_block:
@@ -117,12 +117,12 @@ def parse_and_build(md_path, docx_path):
                 in_code_block = True
             i += 1
             continue
-        
+
         if in_code_block:
             code_buffer.append(line)
             i += 1
             continue
-        
+
         # Table detection
         if "|" in line and line.strip().startswith("|"):
             cells = [c.strip() for c in line.strip().strip("|").split("|")]
@@ -143,12 +143,12 @@ def parse_and_build(md_path, docx_path):
                 in_table = False
                 table_header = []
                 table_rows = []
-        
+
         # Skip horizontal rules
         if line.strip() == "---":
             i += 1
             continue
-        
+
         # Headings
         heading_match = re.match(r"^(#{1,4})\s+(.*)", line)
         if heading_match:
@@ -160,7 +160,7 @@ def parse_and_build(md_path, docx_path):
             p = doc.add_heading(text, level=min(level, 4))
             i += 1
             continue
-        
+
         # Blockquote
         if line.strip().startswith(">"):
             text = re.sub(r"^>\s*", "", line.strip())
@@ -174,7 +174,7 @@ def parse_and_build(md_path, docx_path):
             run.italic = True
             i += 1
             continue
-        
+
         # List items
         list_match = re.match(r"^(\s*)[-*]\s+(.*)", line)
         if list_match:
@@ -191,7 +191,7 @@ def parse_and_build(md_path, docx_path):
             set_run_font(run, "Calibri", "微软雅黑", 10)
             i += 1
             continue
-        
+
         # Numbered list
         num_match = re.match(r"^(\s*)\d+\.\s+(.*)", line)
         if num_match:
@@ -204,7 +204,7 @@ def parse_and_build(md_path, docx_path):
             set_run_font(run, "Calibri", "微软雅黑", 10)
             i += 1
             continue
-        
+
         # Regular paragraph
         text = line.strip()
         if text:
@@ -214,13 +214,13 @@ def parse_and_build(md_path, docx_path):
             text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
             p = doc.add_paragraph(text)
             set_run_font(p.runs[0] if p.runs else p.add_run(""), "Calibri", "微软雅黑", 10.5)
-        
+
         i += 1
-    
+
     # Flush remaining table
     if in_table and table_header:
         add_table_from_rows(doc, table_header, table_rows)
-    
+
     doc.save(docx_path)
     print(f"Saved: {docx_path}")
 

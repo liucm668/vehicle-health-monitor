@@ -10,15 +10,18 @@ from __future__ import annotations
 import struct
 import time
 from abc import ABC, abstractmethod
-from typing import Optional
 
 from .constants import (
-    SID, NRC, SESSION_TYPE, RESET_TYPE,
-    DTC_SUBFUNCTION, SECURITY_LEVEL, POSITIVE_RESPONSE_OFFSET,
+    DTC_SUBFUNCTION,
+    NRC,
+    RESET_TYPE,
+    SECURITY_LEVEL,
+    SESSION_TYPE,
+    SID,
 )
-from .message import UdsRequest, UdsResponse, NegativeResponse
-from .session_manager import SessionManager
 from .dtc_store import DTCStore
+from .message import NegativeResponse, UdsRequest, UdsResponse
+from .session_manager import SessionManager
 
 
 class BaseService(ABC):
@@ -47,7 +50,9 @@ class BaseService(ABC):
         ...
 
     def _nrc(self, nrc: NRC) -> NegativeResponse:
-        return NegativeResponse(rejected_service_id=self.service_id, nrc=nrc.value, description=nrc.name)
+        return NegativeResponse(
+            rejected_service_id=self.service_id, nrc=nrc.value, description=nrc.name
+        )
 
 
 class DiagnosticSessionControlService(BaseService):
@@ -182,7 +187,11 @@ class ReadDTCInformationService(BaseService):
 
         # Response: statusMaskOfDTC(1B) + DTCFormatIdentifier(1B) + DTCCount(2B)
         resp_data = bytes([status_mask, 0x00]) + struct.pack(">H", count)
-        return UdsResponse(service_id=self.service_id, sub_function=DTC_SUBFUNCTION.REPORT_NUMBER_OF_DTC, data=resp_data)
+        return UdsResponse(
+            service_id=self.service_id,
+            sub_function=DTC_SUBFUNCTION.REPORT_NUMBER_OF_DTC,
+            data=resp_data,
+        )
 
     def _report_by_status_mask(self, dtc_store, data) -> UdsResponse | NegativeResponse:
         """子功能0x02: 按状态掩码报告DTC列表"""
@@ -197,7 +206,11 @@ class ReadDTCInformationService(BaseService):
         for entry in matching:
             resp_data += entry.dtc_bytes + bytes([entry.status_mask])
 
-        return UdsResponse(service_id=self.service_id, sub_function=DTC_SUBFUNCTION.REPORT_DTC_BY_STATUS_MASK, data=resp_data)
+        return UdsResponse(
+            service_id=self.service_id,
+            sub_function=DTC_SUBFUNCTION.REPORT_DTC_BY_STATUS_MASK,
+            data=resp_data,
+        )
 
     def _report_supported_dtcs(self, dtc_store) -> UdsResponse:
         """子功能0x0A: 报告所有支持的DTC"""
@@ -206,7 +219,11 @@ class ReadDTCInformationService(BaseService):
         for entry in all_dtcs:
             resp_data += entry.dtc_bytes + bytes([entry.status_mask])
 
-        return UdsResponse(service_id=self.service_id, sub_function=DTC_SUBFUNCTION.REPORT_SUPPORTED_DTC, data=resp_data)
+        return UdsResponse(
+            service_id=self.service_id,
+            sub_function=DTC_SUBFUNCTION.REPORT_SUPPORTED_DTC,
+            data=resp_data,
+        )
 
 
 class ClearDiagnosticInformationService(BaseService):
@@ -292,7 +309,11 @@ class SecurityAccessService(BaseService):
         context["security_attempts"] = 0
 
         seed_bytes = struct.pack(">I", seed)
-        return UdsResponse(service_id=self.service_id, sub_function=SECURITY_LEVEL.LEVEL_1_REQUEST_SEED, data=seed_bytes)
+        return UdsResponse(
+            service_id=self.service_id,
+            sub_function=SECURITY_LEVEL.LEVEL_1_REQUEST_SEED,
+            data=seed_bytes,
+        )
 
     def _send_key(self, request, context) -> UdsResponse | NegativeResponse:
         """验证密钥"""

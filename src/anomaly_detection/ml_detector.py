@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 import numpy as np
-from typing import Optional
 
 try:
     from sklearn.ensemble import IsolationForest
@@ -37,7 +36,9 @@ class IsolationForestDetector:
         random_state: 随机种子（保证结果可复现）
     """
 
-    FEATURE_NAMES = ["mean", "std", "min", "max", "range", "trend", "skewness_proxy", "zscore_latest"]
+    FEATURE_NAMES = [
+        "mean", "std", "min", "max", "range", "trend", "skewness_proxy", "zscore_latest"
+    ]
 
     def __init__(
         self,
@@ -94,7 +95,8 @@ class IsolationForestDetector:
 
         # Normalize to [0, 1]: higher = more anomalous
         # Map raw_score so that _score_offset → 0.0 and very negative → 1.0
-        normalized = max(0.0, min(1.0, (self._score_offset - raw_score) / max(abs(self._score_offset), 1e-9)))
+        denom = max(abs(self._score_offset), 1e-9)
+        normalized = max(0.0, min(1.0, (self._score_offset - raw_score) / denom))
 
         return {
             "is_anomaly": prediction == -1,
@@ -113,7 +115,8 @@ class IsolationForestDetector:
 
         results = []
         for pred, raw in zip(predictions, raw_scores):
-            normalized = max(0.0, min(1.0, (self._score_offset - raw) / max(abs(self._score_offset), 1e-9)))
+            denom = max(abs(self._score_offset), 1e-9)
+            normalized = max(0.0, min(1.0, (self._score_offset - raw) / denom))
             results.append({
                 "is_anomaly": pred == -1,
                 "anomaly_score": round(normalized, 4),

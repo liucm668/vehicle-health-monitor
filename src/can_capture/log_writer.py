@@ -11,10 +11,9 @@
 from __future__ import annotations
 
 import csv
-import os
 import time
 from pathlib import Path
-from typing import Optional, TextIO
+from typing import TextIO
 
 from .base import CANFrame
 
@@ -46,15 +45,17 @@ class CANLogWriter:
         self.prefix = prefix
         self.format = format
         self.flush_interval = flush_interval
-        self.max_file_size_bytes = int(max_file_size_mb * 1024 * 1024) if max_file_size_mb > 0 else 0
+        self.max_file_size_bytes = (
+            int(max_file_size_mb * 1024 * 1024) if max_file_size_mb > 0 else 0
+        )
         self.write_decoded = write_decoded
 
-        self._file: Optional[TextIO] = None
-        self._writer: Optional[csv.DictWriter] = None
+        self._file: TextIO | None = None
+        self._writer: csv.DictWriter | None = None
         self._frame_count = 0
         self._current_file_size = 0
         self._file_index = 0
-        self._start_time: Optional[float] = None
+        self._start_time: float | None = None
 
     def open(self) -> None:
         """创建输出目录和初始日志文件"""
@@ -82,21 +83,29 @@ class CANLogWriter:
         if self.max_file_size_bytes > 0 and self._current_file_size >= self.max_file_size_bytes:
             self._rotate_file()
 
+        writer = self._writer
+        fileobj = self._file
+        if writer is None or fileobj is None:
+            # open() 失败时不要抛 AttributeError: 'NoneType'，给出可读的原因
+            raise RuntimeError("LogWriter 未成功打开输出文件，无法写入帧数据")
+
         row = {
             "timestamp": f"{frame.timestamp:.6f}",
-            "frame_id": f"0x{frame.frame_id:08X}" if frame.is_extended else f"0x{frame.frame_id:03X}",
+            "frame_id": (
+                f"0x{frame.frame_id:08X}" if frame.is_extended else f"0x{frame.frame_id:03X}"
+            ),
             "data_hex": frame.data.hex().upper(),
             "is_extended": str(frame.is_extended).lower(),
             "channel": frame.channel or "",
         }
 
-        self._writer.writerow(row)
+        writer.writerow(row)
         self._frame_count += 1
         self._current_file_size += sum(len(str(v)) + 2 for v in row.values())  # Approximate
 
         # Periodic flush
         if self._frame_count % self.flush_interval == 0:
-            self._file.flush()
+            fileobj.flush()
 
     def _open_new_file(self) -> None:
         """打开新的日志文件"""

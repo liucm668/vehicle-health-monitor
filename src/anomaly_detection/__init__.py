@@ -20,10 +20,10 @@
 - 融合: 两者互补，降低误报率 → 面试时讲"工程落地思维"
 """
 
-from .rule_engine import RuleEngine, ThresholdRule, RateOfChangeRule, ConsistencyRule
-from .ml_detector import IsolationForestDetector
+from .anomaly_scorer import AlertLevel, AnomalyScorer
 from .feature_engine import SlidingWindowFeatureEngine
-from .anomaly_scorer import AnomalyScorer, AlertLevel
+from .ml_detector import IsolationForestDetector
+from .rule_engine import ConsistencyRule, RateOfChangeRule, RuleEngine, ThresholdRule
 
 __all__ = [
     "RuleEngine",

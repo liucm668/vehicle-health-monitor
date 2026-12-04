@@ -12,12 +12,11 @@
 from __future__ import annotations
 
 import struct
-from typing import Optional
+from typing import Any
 
-from .constants import SID, NRC, SESSION_TYPE, DTC_SUBFUNCTION, SECURITY_LEVEL
-from .message import UdsRequest, UdsResponse, NegativeResponse, parse_response
+from .constants import DTC_SUBFUNCTION, SECURITY_LEVEL, SID
 from .ecu_simulator import EcuSimulator
-from .dtc_store import DTCEntry
+from .message import NegativeResponse, UdsRequest, UdsResponse, parse_response
 
 
 class UdsClient:
@@ -29,8 +28,8 @@ class UdsClient:
 
     def __init__(self, ecu: EcuSimulator):
         self.ecu = ecu
-        self._last_request: Optional[UdsRequest] = None
-        self._last_response: Optional[UdsResponse | NegativeResponse] = None
+        self._last_request: UdsRequest | None = None
+        self._last_response: UdsResponse | NegativeResponse | None = None
 
     def send(self, request: UdsRequest) -> UdsResponse | NegativeResponse:
         """发送UDS请求并返回响应"""
@@ -51,11 +50,11 @@ class UdsClient:
         resp = self.send(req)
         return isinstance(resp, UdsResponse)
 
-    def read_vin(self) -> Optional[str]:
+    def read_vin(self) -> str | None:
         """读取VIN码 (DID=0xF190)"""
         return self.read_did(0xF190)
 
-    def read_did(self, did: int) -> Optional[str]:
+    def read_did(self, did: int) -> str | None:
         """读取数据标识符"""
         data = struct.pack(">H", did)
         req = UdsRequest(service_id=SID.READ_DATA_BY_IDENTIFIER, sub_function=0x00, data=data)
@@ -80,7 +79,7 @@ class UdsClient:
         resp = self.send(req)
 
         if isinstance(resp, UdsResponse) and len(resp.data) >= 4:
-            count = struct.unpack(">H", resp.data[2:4])[0]
+            count = int(struct.unpack(">H", resp.data[2:4])[0])
             return count
         return -1
 
@@ -128,17 +127,21 @@ class UdsClient:
         resp = self.send(req)
         return isinstance(resp, UdsResponse)
 
-    def security_access_request_seed(self, level: int = SECURITY_LEVEL.LEVEL_1_REQUEST_SEED) -> Optional[int]:
+    def security_access_request_seed(
+        self, level: int = SECURITY_LEVEL.LEVEL_1_REQUEST_SEED
+    ) -> int | None:
         """请求安全访问种子"""
         req = UdsRequest(service_id=SID.SECURITY_ACCESS, sub_function=level)
         resp = self.send(req)
 
         if isinstance(resp, UdsResponse) and len(resp.data) >= 4:
-            seed = struct.unpack(">I", resp.data[:4])[0]
+            seed = int(struct.unpack(">I", resp.data[:4])[0])
             return seed
         return None
 
-    def security_access_send_key(self, key: int, level: int = SECURITY_LEVEL.LEVEL_1_SEND_KEY) -> bool:
+    def security_access_send_key(
+        self, key: int, level: int = SECURITY_LEVEL.LEVEL_1_SEND_KEY
+    ) -> bool:
         """发送安全访问密钥"""
         key_bytes = struct.pack(">I", key)
         req = UdsRequest(service_id=SID.SECURITY_ACCESS, sub_function=level, data=key_bytes)
@@ -154,7 +157,7 @@ class UdsClient:
     @property
     def last_exchange(self) -> dict:
         """获取最后一次请求/响应对"""
-        result = {}
+        result: dict[str, Any] = {}
         if self._last_request:
             result["request"] = self._last_request.to_bytes().hex()
             result["service"] = self._last_request.service_name

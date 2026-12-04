@@ -23,16 +23,23 @@ project_root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(project_root / "src"))
 
 from can_capture.virtual_ecu import VirtualECU
-from can_parser.dbc_parser import DBCParser
 from can_parser.can_decoder import CANDecoder
+from can_parser.dbc_parser import DBCParser
 from data_pipeline.pipeline_orchestrator import PipelineOrchestrator
 from data_pipeline.query_api import DataQueryAPI
+
+# Windows 控制台默认 GBK/CP936，直接 print ✅ ▶ 💾 等字符会抛 UnicodeEncodeError，
+# 所以入口处统一把标准输出切到 UTF-8。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
 def main():
     parser = argparse.ArgumentParser(description="车辆健康监控 - 数据管道演示")
     parser.add_argument("--duration", type=float, default=15.0, help="采集时长(秒)")
-    parser.add_argument("--scenario", default="mixed", choices=["idle", "accel", "decel", "charge", "mixed"])
+    parser.add_argument(
+        "--scenario", default="mixed", choices=["idle", "accel", "decel", "charge", "mixed"]
+    )
     parser.add_argument("--fault", action="store_true", help="在采集中途注入过压故障")
     parser.add_argument("--fault-after", type=float, default=5.0, help="故障注入延迟(秒)")
     parser.add_argument("--db-path", default="data/timeseries.db", help="数据库路径")
@@ -48,7 +55,10 @@ def main():
     dbc_path = project_root / "data" / "dbc_files" / "sample_powertrain.dbc"
     dbc = DBCParser(str(dbc_path))
     decoder = CANDecoder(dbc)
-    print(f"✅ DBC加载完成: {len(dbc.messages)} 条消息, {sum(len(m.signals) for m in dbc.messages.values())} 个信号")
+    print(
+        f"✅ DBC加载完成: {len(dbc.messages)} 条消息, "
+        f"{sum(len(m.signals) for m in dbc.messages.values())} 个信号"
+    )
 
     # 2. 初始化虚拟ECU
     ecu = VirtualECU(scenario=args.scenario)
@@ -103,7 +113,9 @@ def main():
                     }
 
                 # 通过管道发布
-                pipeline.on_decoded_frame(decoded.message_name, signals, timestamp=decoded.timestamp)
+                pipeline.on_decoded_frame(
+                    decoded.message_name, signals, timestamp=decoded.timestamp
+                )
                 frame_count += 1
 
     except KeyboardInterrupt:
@@ -118,7 +130,7 @@ def main():
     # 6. 打印统计
     stats = pipeline.stats
     print(f"\n{'=' * 60}")
-    print(f"📊 采集统计:")
+    print("📊 采集统计:")
     print(f"   总帧数: {frame_count}")
     print(f"   信号记录: {stats['store']['total_signals']}")
     print(f"   告警记录: {stats['store']['total_alerts']}")
@@ -127,11 +139,14 @@ def main():
     print(f"   Flush次数: {stats['store']['flush_count']}")
     if "anomaly_detection" in stats:
         ad = stats["anomaly_detection"]
-        print(f"   🧠 异常检测: 评估={ad['evaluated']}, WARNING={ad.get('warnings', 0)}, CRITICAL={ad.get('criticals', 0)}")
+        print(
+            f"   🧠 异常检测: 评估={ad['evaluated']}, "
+            f"WARNING={ad.get('warnings', 0)}, CRITICAL={ad.get('criticals', 0)}"
+        )
     print(f"   数据库: {args.db_path}")
 
     # 7. 查询验证
-    print(f"\n🔍 数据验证:")
+    print("\n🔍 数据验证:")
     api = DataQueryAPI(args.db_path)
     api.open()
 
@@ -151,7 +166,7 @@ def main():
 
     api.close()
 
-    print(f"\n💡 下一步: 运行 `streamlit run dashboard/app.py` 查看可视化看板")
+    print("\n💡 下一步: 运行 `streamlit run dashboard/app.py` 查看可视化看板")
     print(f"{'=' * 60}")
 
 

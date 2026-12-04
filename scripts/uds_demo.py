@@ -18,9 +18,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from uds_protocol.constants import RESET_TYPE, SESSION_TYPE
 from uds_protocol.ecu_simulator import EcuSimulator
 from uds_protocol.uds_client import UdsClient
-from uds_protocol.constants import SESSION_TYPE, RESET_TYPE
+
+# Windows 控制台默认 GBK/CP936，直接 print ✅ ▶ 💾 等字符会抛 UnicodeEncodeError，
+# 所以入口处统一把标准输出切到 UTF-8。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
 def print_section(title: str):
@@ -93,7 +98,7 @@ def main():
     print_section("Step 7: TesterPresent心跳 (0x3E)")
     for i in range(3):
         client.tester_present(suppress_response=True)
-    print(f"  ✅ 发送了3次TesterPresent (suppress positive response)")
+    print("  ✅ 发送了3次TesterPresent (suppress positive response)")
 
     # ─── Step 8: ECU Reset (now allowed) ────────────────────
     print_section("Step 8: ECU硬复位 (ECUReset 0x11)")

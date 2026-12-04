@@ -22,12 +22,17 @@ from pathlib import Path
 project_root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(project_root / "src"))
 
-from can_capture.virtual_ecu import VirtualECU
-from can_parser.dbc_parser import DBCParser
-from can_parser.can_decoder import CANDecoder
-from anomaly_detection.rule_engine import RuleEngine, ThresholdRule, RateOfChangeRule
+from anomaly_detection.anomaly_scorer import AlertLevel, AnomalyScorer
 from anomaly_detection.feature_engine import SlidingWindowFeatureEngine
-from anomaly_detection.anomaly_scorer import AnomalyScorer, AlertLevel
+from anomaly_detection.rule_engine import RateOfChangeRule, RuleEngine, ThresholdRule
+from can_capture.virtual_ecu import VirtualECU
+from can_parser.can_decoder import CANDecoder
+from can_parser.dbc_parser import DBCParser
+
+# Windows 控制台默认 GBK/CP936，直接 print ✅ ▶ 💾 等字符会抛 UnicodeEncodeError，
+# 所以入口处统一把标准输出切到 UTF-8。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
 def build_bms_rule_engine() -> RuleEngine:
@@ -63,7 +68,9 @@ def main():
     parser = argparse.ArgumentParser(description="车辆异常检测演示")
     parser.add_argument("--duration", type=float, default=8.0, help="采集时长(秒)")
     parser.add_argument("--fault-after", type=float, default=4.0, help="故障注入延迟(秒)")
-    parser.add_argument("--scenario", default="mixed", choices=["idle", "accel", "decel", "charge", "mixed"])
+    parser.add_argument(
+        "--scenario", default="mixed", choices=["idle", "accel", "decel", "charge", "mixed"]
+    )
     args = parser.parse_args()
 
     print("=" * 70)
@@ -82,7 +89,10 @@ def main():
     scorer = AnomalyScorer(rule_weight=0.6, ml_weight=0.4)
 
     print(f"[OK] Rule engine: {rule_engine.rule_count} rules loaded")
-    print(f"[OK] Feature engine: window={feature_engine.window_size}, step={feature_engine.step_size}")
+    print(
+        f"[OK] Feature engine: window={feature_engine.window_size}, "
+        f"step={feature_engine.step_size}"
+    )
     print(f"[OK] Virtual ECU: scenario={args.scenario}")
     print(f"[OK] Fault injection at t={args.fault_after}s")
     print()
@@ -175,7 +185,7 @@ def main():
     ecu.close()
 
     print(f"\n{'=' * 70}")
-    print(f"  ANOMALY DETECTION SUMMARY")
+    print("  ANOMALY DETECTION SUMMARY")
     print(f"{'=' * 70}")
     print(f"  Frames processed:  {frame_count}")
     print(f"  Total anomalies:   {anomaly_count}")

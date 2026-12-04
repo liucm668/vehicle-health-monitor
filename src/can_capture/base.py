@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Iterator, Optional
 
 
 @dataclass(slots=True)
@@ -32,7 +32,7 @@ class CANFrame:
     data: bytes
     timestamp: float
     is_extended: bool = False
-    channel: Optional[str] = None
+    channel: str | None = None
 
     @property
     def dlc(self) -> int:

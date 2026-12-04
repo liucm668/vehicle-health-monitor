@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Optional
 
 
 @dataclass
@@ -37,7 +36,9 @@ class DetectionRule(ABC):
     def name(self) -> str: ...
 
     @abstractmethod
-    def check(self, signal_name: str, value: float, timestamp: float, **kwargs) -> Optional[AnomalyResult]:
+    def check(
+        self, signal_name: str, value: float, timestamp: float, **kwargs
+    ) -> AnomalyResult | None:
         """检查单个数据点
 
         Returns:
@@ -58,8 +59,8 @@ class ThresholdRule(DetectionRule):
     def __init__(
         self,
         signal_name: str,
-        lower: Optional[float] = None,
-        upper: Optional[float] = None,
+        lower: float | None = None,
+        upper: float | None = None,
         severity_weight: float = 1.0,
     ):
         self.signal_name = signal_name
@@ -76,7 +77,9 @@ class ThresholdRule(DetectionRule):
             bounds.append(f"<{self.upper}")
         return f"threshold_{self.signal_name}_{'_'.join(bounds)}"
 
-    def check(self, signal_name: str, value: float, timestamp: float, **kwargs) -> Optional[AnomalyResult]:
+    def check(
+        self, signal_name: str, value: float, timestamp: float, **kwargs
+    ) -> AnomalyResult | None:
         if signal_name != self.signal_name:
             return None
 
@@ -135,14 +138,16 @@ class RateOfChangeRule(DetectionRule):
         self.signal_name = signal_name
         self.max_rate = max_rate
         self.unit = unit
-        self._prev_value: Optional[float] = None
-        self._prev_timestamp: Optional[float] = None
+        self._prev_value: float | None = None
+        self._prev_timestamp: float | None = None
 
     @property
     def name(self) -> str:
         return f"rate_{self.signal_name}_max{self.max_rate}{self.unit}"
 
-    def check(self, signal_name: str, value: float, timestamp: float, **kwargs) -> Optional[AnomalyResult]:
+    def check(
+        self, signal_name: str, value: float, timestamp: float, **kwargs
+    ) -> AnomalyResult | None:
         if signal_name != self.signal_name:
             return None
 
@@ -196,8 +201,8 @@ class ConsistencyRule(DetectionRule):
         self,
         primary_signal: str,
         reference_signal: str,
-        expected_ratio: Optional[float] = None,
-        expected_diff: Optional[float] = None,
+        expected_ratio: float | None = None,
+        expected_diff: float | None = None,
         tolerance: float = 0.1,
     ):
         self.primary_signal = primary_signal
@@ -205,7 +210,7 @@ class ConsistencyRule(DetectionRule):
         self.expected_ratio = expected_ratio
         self.expected_diff = expected_diff
         self.tolerance = tolerance
-        self._reference_value: Optional[float] = None
+        self._reference_value: float | None = None
 
     @property
     def name(self) -> str:
@@ -218,7 +223,9 @@ class ConsistencyRule(DetectionRule):
         if signal_name == self.reference_signal:
             self._reference_value = value
 
-    def check(self, signal_name: str, value: float, timestamp: float, **kwargs) -> Optional[AnomalyResult]:
+    def check(
+        self, signal_name: str, value: float, timestamp: float, **kwargs
+    ) -> AnomalyResult | None:
         if signal_name != self.primary_signal:
             return None
         if self._reference_value is None:
@@ -230,7 +237,8 @@ class ConsistencyRule(DetectionRule):
             if ref == 0:
                 return None
             actual_ratio = value / ref
-            deviation = abs(actual_ratio - self.expected_ratio) / max(abs(self.expected_ratio), 1e-9)
+            denom = max(abs(self.expected_ratio), 1e-9)
+            deviation = abs(actual_ratio - self.expected_ratio) / denom
             if deviation <= self.tolerance:
                 return None
             score = min(1.0, deviation / (self.tolerance * 5))
@@ -239,8 +247,15 @@ class ConsistencyRule(DetectionRule):
                 score=score,
                 rule_name=self.name,
                 signal_name=signal_name,
-                reason=f"比值 {actual_ratio:.3f} 偏离期望 {self.expected_ratio:.3f} (偏差 {deviation:.1%})",
-                details={"actual_ratio": actual_ratio, "expected": self.expected_ratio, "ref_value": ref},
+                reason=(
+                    f"比值 {actual_ratio:.3f} 偏离期望 "
+                    f"{self.expected_ratio:.3f} (偏差 {deviation:.1%})"
+                ),
+                details={
+                    "actual_ratio": actual_ratio,
+                    "expected": self.expected_ratio,
+                    "ref_value": ref,
+                },
             )
 
         if self.expected_diff is not None:
@@ -254,8 +269,15 @@ class ConsistencyRule(DetectionRule):
                 score=score,
                 rule_name=self.name,
                 signal_name=signal_name,
-                reason=f"差值 {actual_diff:.3f} 偏离期望 {self.expected_diff:.3f} (偏差 {deviation:.3f})",
-                details={"actual_diff": actual_diff, "expected": self.expected_diff, "ref_value": ref},
+                reason=(
+                    f"差值 {actual_diff:.3f} 偏离期望 "
+                    f"{self.expected_diff:.3f} (偏差 {deviation:.3f})"
+                ),
+                details={
+                    "actual_diff": actual_diff,
+                    "expected": self.expected_diff,
+                    "ref_value": ref,
+                },
             )
 
         return None

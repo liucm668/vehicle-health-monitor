@@ -7,9 +7,7 @@
 - CANFrame: 数据类基本功能
 """
 
-import csv
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -17,11 +15,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.can_capture.base import CANFrame
-from src.can_capture.virtual_ecu import VirtualECU
 from src.can_capture.log_replayer import LogReplayer
 from src.can_capture.log_writer import CANLogWriter
-from src.can_parser import DBCParser, CANDecoder
-
+from src.can_capture.virtual_ecu import VirtualECU
+from src.can_parser import CANDecoder, DBCParser
 
 SAMPLE_DBC = Path(__file__).parent.parent / "data" / "dbc_files" / "sample_powertrain.dbc"
 
@@ -159,7 +156,9 @@ class TestLogWriterAndReplayer(unittest.TestCase):
         writer = CANLogWriter(output_dir=outdir, flush_interval=1)
         test_frames = [
             CANFrame(frame_id=0x123, data=bytes([0x01, 0x02]), timestamp=1.0),
-            CANFrame(frame_id=0x456, data=bytes([0xAA, 0xBB, 0xCC]), timestamp=1.1, is_extended=True),
+            CANFrame(
+                frame_id=0x456, data=bytes([0xAA, 0xBB, 0xCC]), timestamp=1.1, is_extended=True
+            ),
             CANFrame(frame_id=0x789, data=bytes(8), timestamp=1.2),
         ]
 

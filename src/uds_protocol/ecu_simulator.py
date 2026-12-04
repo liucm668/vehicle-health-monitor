@@ -13,22 +13,20 @@
 
 from __future__ import annotations
 
-from typing import Optional
-
-from .constants import SID, NRC
-from .message import UdsRequest, UdsResponse, NegativeResponse, parse_response
-from .session_manager import SessionManager
+from .constants import NRC, SID
 from .dtc_store import DTCStore
+from .message import NegativeResponse, UdsRequest, UdsResponse
 from .services import (
     BaseService,
+    ClearDiagnosticInformationService,
     DiagnosticSessionControlService,
     ECUResetService,
     ReadDataByIdentifierService,
     ReadDTCInformationService,
-    ClearDiagnosticInformationService,
-    TesterPresentService,
     SecurityAccessService,
+    TesterPresentService,
 )
+from .session_manager import SessionManager
 
 
 class EcuSimulator:
@@ -81,9 +79,11 @@ class EcuSimulator:
         """
         try:
             request = UdsRequest.from_bytes(raw)
-        except ValueError as e:
+        except ValueError:
             # Malformed request → General Reject
-            nrc = NegativeResponse(rejected_service_id=raw[0] if raw else 0x00, nrc=NRC.GENERAL_REJECT.value)
+            nrc = NegativeResponse(
+                rejected_service_id=raw[0] if raw else 0x00, nrc=NRC.GENERAL_REJECT.value
+            )
             return nrc.to_bytes()
 
         return self.handle_request(request).to_bytes()

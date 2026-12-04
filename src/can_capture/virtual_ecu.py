@@ -21,7 +21,7 @@ import math
 import random
 import struct
 import time
-from typing import Iterator, Optional
+from collections.abc import Iterator
 
 from .base import CANDataSource, CANFrame
 
@@ -45,11 +45,11 @@ class VirtualECU(CANDataSource):
 
     def __init__(
         self,
-        dbc_path: Optional[str] = None,
+        dbc_path: str | None = None,
         cycle_ms: int = 100,
         scenario: str = "mixed",
         noise_level: float = 0.02,
-        inject_fault_after: Optional[float] = None,
+        inject_fault_after: float | None = None,
         fault_type: str = "cell_overvolt",
     ):
         self.dbc_path = dbc_path
@@ -138,7 +138,9 @@ class VirtualECU(CANDataSource):
 
         根据scenario和时间演化各信号值，叠加噪声。
         """
-        noise = lambda base: base * (1.0 + random.gauss(0, self.noise_level))
+        def noise(base: float) -> float:
+            """按 noise_level 叠加高斯噪声"""
+            return base * (1.0 + random.gauss(0, self.noise_level))
 
         if self.scenario == "idle":
             target_rpm = 800.0
@@ -245,7 +247,8 @@ class VirtualECU(CANDataSource):
           MinCellVoltage occupies bits 52-63 → byte[6] high nibble + byte[7] full
         """
         voltage_raw = int(self._pack_voltage / 0.1) & 0xFFFF
-        current_raw = int(self._pack_current / 0.1) & 0xFFFF  # Python handles negative & mask correctly
+        # Python handles negative & mask correctly
+        current_raw = int(self._pack_current / 0.1) & 0xFFFF
 
         soc_raw = int(self._soc / 0.5) & 0xFF
         max_cell_raw = int(self._max_cell_v / 0.001) & 0xFFF

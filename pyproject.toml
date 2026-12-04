@@ -83,7 +83,10 @@ select = ["E", "F", "I", "N", "W", "UP"]
 "dashboard/app.py" = ["E402"]
 "generate_doc.py" = ["E402"]
 "generate_knowledge_doc.py" = ["E402"]
-"tests/*.py" = ["E402"]
+# E402: 同上，测试也要先把 src 加进 sys.path。
+# N802: setUp/tearDown/setUpClass/tearDownClass 是 unittest 框架规定的 camelCase
+#       钩子名，改成小写测试就不会被调用了，不是命名不规范。
+"tests/*.py" = ["E402", "N802"]
 
 [tool.ruff.lint.pep8-naming]
 # SESSION_TYPE / RESET_TYPE / DTC_SUBFUNCTION / SECURITY_LEVEL 是 UDS(ISO 14229)

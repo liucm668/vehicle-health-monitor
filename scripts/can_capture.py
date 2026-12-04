@@ -26,9 +26,14 @@ from pathlib import Path
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.can_capture import VirtualECU, LogReplayer
+from src.can_capture import LogReplayer, VirtualECU
 from src.can_capture.log_writer import CANLogWriter
-from src.can_parser import DBCParser, CANDecoder
+from src.can_parser import CANDecoder, DBCParser
+
+# Windows 控制台默认 GBK/CP936，直接 print ✅ ▶ 💾 等字符会抛 UnicodeEncodeError，
+# 所以入口处统一把标准输出切到 UTF-8。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
 def parse_args() -> argparse.Namespace:
@@ -172,7 +177,10 @@ def main() -> None:
         print(f"💾 日志输出: {args.output}")
 
     # Main capture loop
-    print(f"\n▶  开始采集... {'(Ctrl+C 停止)' if args.duration is None else f'(持续 {args.duration}s)'}\n")
+    print(
+        "\n▶  开始采集... "
+        f"{'(Ctrl+C 停止)' if args.duration is None else f'(持续 {args.duration}s)'}\n"
+    )
     start_time = time.time()
     frame_count = 0
 
@@ -223,7 +231,7 @@ def main() -> None:
         elapsed = time.time() - start_time
         rate = frame_count / elapsed if elapsed > 0 else 0
         print(f"\n{'='*50}")
-        print(f"📊 采集统计:")
+        print("📊 采集统计:")
         print(f"   总帧数: {frame_count}")
         print(f"   时长:   {elapsed:.2f}s")
         print(f"   速率:   {rate:.1f} Hz")

@@ -11,9 +11,8 @@ from pathlib import Path
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.can_parser.dbc_parser import DBCParser, SignalDef
 from src.can_parser.can_decoder import CANDecoder
-
+from src.can_parser.dbc_parser import DBCParser, SignalDef
 
 SAMPLE_DBC = Path(__file__).parent.parent / "data" / "dbc_files" / "sample_powertrain.dbc"
 

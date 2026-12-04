@@ -15,11 +15,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from uds_protocol.constants import SID, NRC, SESSION_TYPE, RESET_TYPE, DTC_SUBFUNCTION, SECURITY_LEVEL
-from uds_protocol.message import UdsRequest, UdsResponse, NegativeResponse, parse_response
-from uds_protocol.session_manager import SessionManager
-from uds_protocol.dtc_store import DTCStore, DTCEntry, DTCStatus
+from uds_protocol.constants import DTC_SUBFUNCTION, NRC, RESET_TYPE, SESSION_TYPE, SID
+from uds_protocol.dtc_store import DTCEntry, DTCStatus, DTCStore
 from uds_protocol.ecu_simulator import EcuSimulator
+from uds_protocol.message import NegativeResponse, UdsRequest, UdsResponse, parse_response
+from uds_protocol.session_manager import SessionManager
 from uds_protocol.uds_client import UdsClient
 
 
@@ -147,7 +147,9 @@ class TestEcuSimulator(unittest.TestCase):
         self.assertEqual(resp.nrc, NRC.SERVICE_NOT_SUPPORTED.value)
 
     def test_diagnostic_session_control(self):
-        req = UdsRequest(service_id=SID.DIAGNOSTIC_SESSION_CONTROL, sub_function=SESSION_TYPE.EXTENDED)
+        req = UdsRequest(
+            service_id=SID.DIAGNOSTIC_SESSION_CONTROL, sub_function=SESSION_TYPE.EXTENDED
+        )
         resp = self.ecu.handle_request(req)
         self.assertIsInstance(resp, UdsResponse)
         self.assertEqual(self.ecu.session.current_session, SESSION_TYPE.EXTENDED)
@@ -188,13 +190,19 @@ class TestEcuSimulator(unittest.TestCase):
 
     def test_ecu_reset_in_extended_session(self):
         # Switch to extended first
-        self.ecu.handle_request(UdsRequest(service_id=SID.DIAGNOSTIC_SESSION_CONTROL, sub_function=SESSION_TYPE.EXTENDED))
+        self.ecu.handle_request(
+            UdsRequest(
+                service_id=SID.DIAGNOSTIC_SESSION_CONTROL, sub_function=SESSION_TYPE.EXTENDED
+            )
+        )
         req = UdsRequest(service_id=SID.ECU_RESET, sub_function=RESET_TYPE.HARD_RESET)
         resp = self.ecu.handle_request(req)
         self.assertIsInstance(resp, UdsResponse)
 
     def test_clear_dtc_requires_extended_session(self):
-        req = UdsRequest(service_id=SID.CLEAR_DIAGNOSTIC_INFORMATION, sub_function=0x00, data=b"\xFF\xFF\xFF")
+        req = UdsRequest(
+            service_id=SID.CLEAR_DIAGNOSTIC_INFORMATION, sub_function=0x00, data=b"\xFF\xFF\xFF"
+        )
         resp = self.ecu.handle_request(req)
         self.assertIsInstance(resp, NegativeResponse)
 

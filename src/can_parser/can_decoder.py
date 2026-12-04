@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 from .dbc_parser import DBCParser, SignalDef
 
@@ -52,7 +51,7 @@ class CANDecoder:
         frame_id: int,
         data: bytes,
         timestamp: float = 0.0,
-    ) -> Optional[DecodedFrame]:
+    ) -> DecodedFrame | None:
         """解码单帧CAN报文
 
         Args:

@@ -10,7 +10,6 @@
 
 import os
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -19,9 +18,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from data_pipeline.mqtt_bridge import InProcessBroker, MqttMessage, MqttPublisher, MqttSubscriber
-from data_pipeline.time_series_store import TimeSeriesStore
-from data_pipeline.query_api import DataQueryAPI
 from data_pipeline.pipeline_orchestrator import PipelineOrchestrator
+from data_pipeline.query_api import DataQueryAPI
+from data_pipeline.time_series_store import TimeSeriesStore
 
 
 class TestInProcessBroker(unittest.TestCase):
@@ -243,7 +242,11 @@ class TestPipelineOrchestrator(unittest.TestCase):
             pipeline.on_decoded_frame(
                 message_name="ENGINE_DATA_01",
                 signals={
-                    "EngineSpeed": {"value": float(1000 + i * 100), "unit": "rpm", "raw": 1000 + i * 100},
+                    "EngineSpeed": {
+                        "value": float(1000 + i * 100),
+                        "unit": "rpm",
+                        "raw": 1000 + i * 100,
+                    },
                     "EngineCoolantTemp": {"value": 80.0 + i, "unit": "degC", "raw": 80 + i},
                 },
                 timestamp=base_ts + i,

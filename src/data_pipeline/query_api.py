@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
-from typing import Optional
 
 
 class DataQueryAPI:
@@ -31,7 +30,7 @@ class DataQueryAPI:
 
     def __init__(self, db_path: str | Path = "data/timeseries.db"):
         self.db_path = Path(db_path)
-        self._conn: Optional[sqlite3.Connection] = None
+        self._conn: sqlite3.Connection | None = None
 
     def open(self) -> None:
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -44,11 +43,11 @@ class DataQueryAPI:
 
     def query_signals(
         self,
-        start_time: Optional[float] = None,
-        end_time: Optional[float] = None,
-        vehicle_id: Optional[str] = None,
-        message_name: Optional[str] = None,
-        signal_names: Optional[list[str]] = None,
+        start_time: float | None = None,
+        end_time: float | None = None,
+        vehicle_id: str | None = None,
+        message_name: str | None = None,
+        signal_names: list[str] | None = None,
         limit: int = 10000,
         offset: int = 0,
     ) -> list[dict]:
@@ -96,11 +95,11 @@ class DataQueryAPI:
 
     def query_alerts(
         self,
-        start_time: Optional[float] = None,
-        end_time: Optional[float] = None,
-        vehicle_id: Optional[str] = None,
-        severity: Optional[str] = None,
-        alert_type: Optional[str] = None,
+        start_time: float | None = None,
+        end_time: float | None = None,
+        vehicle_id: str | None = None,
+        severity: str | None = None,
+        alert_type: str | None = None,
         limit: int = 1000,
     ) -> list[dict]:
         """查询告警数据"""
@@ -150,9 +149,9 @@ class DataQueryAPI:
     def get_signal_summary(
         self,
         signal_name: str,
-        vehicle_id: Optional[str] = None,
-        start_time: Optional[float] = None,
-        end_time: Optional[float] = None,
+        vehicle_id: str | None = None,
+        start_time: float | None = None,
+        end_time: float | None = None,
     ) -> dict:
         """获取单个信号的统计摘要 (min/max/avg/count/latest)"""
         if self._conn is None:
@@ -195,10 +194,14 @@ class DataQueryAPI:
             "sample_count": row["sample_count"],
             "first_timestamp": row["first_ts"],
             "last_timestamp": row["last_ts"],
-            "duration_sec": round(row["last_ts"] - row["first_ts"], 2) if row["first_ts"] and row["last_ts"] else 0,
+            "duration_sec": (
+                round(row["last_ts"] - row["first_ts"], 2)
+                if row["first_ts"] and row["last_ts"]
+                else 0
+            ),
         }
 
-    def list_available_signals(self, vehicle_id: Optional[str] = None) -> list[dict]:
+    def list_available_signals(self, vehicle_id: str | None = None) -> list[dict]:
         """列出所有可用信号及其基本信息"""
         if self._conn is None:
             raise RuntimeError("Call open() before querying")

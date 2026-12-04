@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import csv
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Iterator, Optional
 
 from .base import CANDataSource, CANFrame
 
@@ -38,8 +38,8 @@ class LogReplayer(CANDataSource):
         realtime: bool = True,
         speed_factor: float = 1.0,
         loop: bool = False,
-        start_time: Optional[float] = None,
-        end_time: Optional[float] = None,
+        start_time: float | None = None,
+        end_time: float | None = None,
     ):
         self.log_path = Path(log_path)
         self.realtime = realtime
@@ -87,9 +87,6 @@ class LogReplayer(CANDataSource):
             self.open()
 
         while self._running and self._frames:
-            wall_start = time.time()
-            log_base_ts = self._frames[0].timestamp
-
             for i, frame in enumerate(self._frames):
                 if not self._running:
                     break
@@ -109,7 +106,7 @@ class LogReplayer(CANDataSource):
     def _load_csv(self) -> list[CANFrame]:
         """从CSV文件加载CAN帧"""
         frames = []
-        with open(self.log_path, "r", encoding="utf-8") as f:
+        with open(self.log_path, encoding="utf-8") as f:
             reader = csv.DictReader(f)
             for row in reader:
                 frame = CANFrame(

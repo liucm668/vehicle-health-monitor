@@ -64,7 +64,6 @@ db_path = st.sidebar.text_input(
 
 auto_refresh = st.sidebar.checkbox("自动刷新", value=False, help="每5秒自动刷新数据")
 if auto_refresh:
-    import streamlit.components.v1 as components
     # Note: st.experimental_rerun is deprecated; use st.rerun in newer versions
     time.sleep(5)
     st.rerun()
@@ -80,7 +79,10 @@ try:
     api.open()
 except Exception as e:
     st.error(f"❌ 无法连接数据库: {e}")
-    st.info("请先运行数据采集脚本生成数据: `python scripts/can_capture.py --source virtual --decode --duration 30`")
+    st.info(
+        "请先运行数据采集脚本生成数据: "
+        "`python scripts/can_capture.py --source virtual --decode --duration 30`"
+    )
     st.stop()
 
 # ─── Available Signals ────────────────────────────────────────
@@ -92,7 +94,10 @@ if not available_signals:
     st.stop()
 
 signal_options = [f"{s['message_name']}.{s['signal_name']}" for s in available_signals]
-signal_unit_map = {f"{s['message_name']}.{s['signal_name']}": s.get("unit", "") for s in available_signals}
+signal_unit_map = {
+    f"{s['message_name']}.{s['signal_name']}": s.get("unit", "")
+    for s in available_signals
+}
 
 # ─── Signal Selector ──────────────────────────────────────────
 selected_signals = st.sidebar.multiselect(
@@ -118,7 +123,10 @@ if selected_signals:
                 value=f"{summary.get('avg', 'N/A')}",
                 delta=f"范围: {summary.get('min', '?')} ~ {summary.get('max', '?')}",
             )
-            st.caption(f"采样数: {summary.get('sample_count', 0)} | 时长: {summary.get('duration_sec', 0)}s")
+            st.caption(
+                f"采样数: {summary.get('sample_count', 0)} | "
+                f"时长: {summary.get('duration_sec', 0)}s"
+            )
 
 # ─── Waveform Chart ───────────────────────────────────────────
 st.subheader("📈 信号波形")
@@ -141,7 +149,9 @@ if selected_signals:
         if all_data:
             df = pd.DataFrame(all_data)
             # Pivot for multi-line chart
-            pivot_df = df.pivot_table(index="timestamp", columns="signal", values="value", aggfunc="first")
+            pivot_df = df.pivot_table(
+                index="timestamp", columns="signal", values="value", aggfunc="first"
+            )
             pivot_df = pivot_df.sort_index()
 
             st.line_chart(pivot_df, use_container_width=True)
@@ -182,8 +192,9 @@ if all_alerts:
     # --- Rule Hit Distribution (from alert_type) ---
     st.markdown("**规则命中分布**")
     try:
-        import pandas as pd
         from collections import Counter
+
+        import pandas as pd
 
         alert_types = [a.get("alert_type", "unknown") for a in all_alerts]
         type_counts = Counter(alert_types)
@@ -217,7 +228,9 @@ if all_alerts:
             score_df["time_label"] = score_df["timestamp"].apply(
                 lambda t: time.strftime("%H:%M:%S", time.localtime(t))
             )
-            pivot_score = score_df.pivot_table(index="time_label", columns="severity", values="score", aggfunc="mean")
+            pivot_score = score_df.pivot_table(
+                index="time_label", columns="severity", values="score", aggfunc="mean"
+            )
             st.line_chart(pivot_score, use_container_width=True)
         else:
             st.info("告警数据中无异常分数信息")
@@ -254,7 +267,9 @@ recent_alerts = all_alerts[:20] if all_alerts else []
 if recent_alerts:
     for alert in recent_alerts:
         severity = alert.get("severity", "info")
-        css_class = f"alert-{severity}" if severity in ("critical", "warning", "info") else "alert-info"
+        css_class = (
+            f"alert-{severity}" if severity in ("critical", "warning", "info") else "alert-info"
+        )
         ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(alert["timestamp"]))
 
         icon = {"critical": "🔴", "warning": "🟡", "info": "🟢"}.get(severity, "⚪")

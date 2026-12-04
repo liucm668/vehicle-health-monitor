@@ -16,12 +16,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from anomaly_detection.rule_engine import (
-    ThresholdRule, RateOfChangeRule, ConsistencyRule, RuleEngine,
-)
+from anomaly_detection.anomaly_scorer import AlertLevel, AnomalyScorer
 from anomaly_detection.feature_engine import SlidingWindowFeatureEngine
 from anomaly_detection.ml_detector import IsolationForestDetector
-from anomaly_detection.anomaly_scorer import AnomalyScorer, AlertLevel
+from anomaly_detection.rule_engine import (
+    ConsistencyRule,
+    RateOfChangeRule,
+    RuleEngine,
+    ThresholdRule,
+)
 
 
 class TestThresholdRule(unittest.TestCase):
@@ -242,21 +245,27 @@ class TestAnomalyScorer(unittest.TestCase):
     def test_warning_level(self):
         scorer = AnomalyScorer()
         from anomaly_detection.rule_engine import AnomalyResult
-        rule_r = AnomalyResult(is_anomalous=True, score=0.5, rule_name="test", signal_name="Speed", reason="test")
+        rule_r = AnomalyResult(
+            is_anomalous=True, score=0.5, rule_name="test", signal_name="Speed", reason="test"
+        )
         result = scorer.fuse("Speed", 1.0, rule_results=[rule_r], ml_score=0.2)
         self.assertEqual(result.alert_level, AlertLevel.WARNING)
 
     def test_critical_level(self):
         scorer = AnomalyScorer()
         from anomaly_detection.rule_engine import AnomalyResult
-        rule_r = AnomalyResult(is_anomalous=True, score=0.9, rule_name="test", signal_name="V", reason="过压")
+        rule_r = AnomalyResult(
+            is_anomalous=True, score=0.9, rule_name="test", signal_name="V", reason="过压"
+        )
         result = scorer.fuse("V", 1.0, rule_results=[rule_r], ml_score=0.8)
         self.assertEqual(result.alert_level, AlertLevel.CRITICAL)
 
     def test_rules_only_no_ml(self):
         scorer = AnomalyScorer()
         from anomaly_detection.rule_engine import AnomalyResult
-        rule_r = AnomalyResult(is_anomalous=True, score=0.7, rule_name="test", signal_name="V", reason="过压")
+        rule_r = AnomalyResult(
+            is_anomalous=True, score=0.7, rule_name="test", signal_name="V", reason="过压"
+        )
         result = scorer.fuse("V", 1.0, rule_results=[rule_r], ml_score=None)
         self.assertEqual(result.final_score, 0.7)
         self.assertEqual(result.alert_level, AlertLevel.CRITICAL)

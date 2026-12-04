@@ -1,8 +1,8 @@
 """Generate project explanation Word document for mobile reading."""
 
 from docx import Document
-from docx.shared import Pt, Inches, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.shared import Pt
 
 doc = Document()
 
@@ -86,7 +86,12 @@ doc.add_paragraph('类比：就像交警指挥中心的监控大屏。')
 doc.add_heading('P5：模拟4S店的诊断仪', level=2)
 doc.add_paragraph('问题：车出了故障码，怎么读出来、怎么清除？')
 doc.add_paragraph('我们做了什么：按照国际标准ISO 14229，实现了诊断仪的核心功能：')
-for item in ['读取车辆VIN码', '读取/清除故障码（DTC）', '安全解锁（防止随便清故障码）', 'ECU复位重启']:
+for item in [
+    '读取车辆VIN码',
+    '读取/清除故障码（DTC）',
+    '安全解锁（防止随便清故障码）',
+    'ECU复位重启',
+]:
     doc.add_paragraph(item, style='List Bullet')
 doc.add_paragraph('类比：就像4S店技师插上诊断仪，读故障码、修完再清掉。')
 
@@ -141,8 +146,10 @@ doc.add_paragraph('独立开发 | Python | GitHub: liucm668/vehicle-health-monit
 
 items = [
     '用Python模拟了一辆新能源车的CAN通信过程：解析DBC通信矩阵、解码原始报文为物理信号，并开发了能模拟多种工况和电池故障的虚拟ECU',
-    '搭建了数据采集→存储→AI分析的完整管道：消息队列传输 + SQLite时序存储 + 国标规则引擎与机器学习融合的异常检测，自动识别电压突变、电芯过压等故障并分级告警',
-    '实现了车载诊断仪的核心功能（ISO 14229 UDS协议）：读取VIN和故障码、安全解锁、清除DTC、ECU复位等7个标准诊断服务',
+    '搭建了数据采集→存储→AI分析的完整管道：消息队列传输 + SQLite时序存储 '
+    '+ 国标规则引擎与机器学习融合的异常检测，自动识别电压突变、电芯过压等故障并分级告警',
+    '实现了车载诊断仪的核心功能（ISO 14229 UDS协议）：读取VIN和故障码、'
+    '安全解锁、清除DTC、ECU复位等7个标准诊断服务',
     '开发了Streamlit实时监控看板；全项目3900+行代码，112个自动化测试，零外部依赖即可运行',
 ]
 for item in items:
@@ -165,13 +172,17 @@ doc.add_paragraph('高频追问准备：', style='Heading 3')
 
 qa = [
     ('Q: 为什么选手写DBC解析而不是用cantools？',
-     'A: cantools封装了细节，手写让我理解了位布局和大小端差异。实际项目中我会用成熟库，但理解底层原理能帮我排查问题。'),
+     'A: cantools封装了细节，手写让我理解了位布局和大小端差异。'
+     '实际项目中我会用成熟库，但理解底层原理能帮我排查问题。'),
     ('Q: 小端位提取的坑是什么？',
-     'A: 大端思维会按字节偏移拼接，对非字节对齐的信号会算错。正确做法是把整个帧转LE整数后直接移位。'),
+     'A: 大端思维会按字节偏移拼接，对非字节对齐的信号会算错。'
+     '正确做法是把整个帧转LE整数后直接移位。'),
     ('Q: VirtualECU和真实ECU的区别？',
-     'A: 接口相同（都输出CANFrame），内部用简化物理模型替代真实电化学。接入真实硬件只需替换DataSource接口，不改下游代码。'),
+     'A: 接口相同（都输出CANFrame），内部用简化物理模型替代真实电化学。'
+     '接入真实硬件只需替换DataSource接口，不改下游代码。'),
     ('Q: 为什么规则权重比ML高？',
-     'A: 车辆安全系统中确定性规则的误报率远低于ML。国标定义的阈值是经过验证的安全边界，ML作为补充捕捉渐变异常。'),
+     'A: 车辆安全系统中确定性规则的误报率远低于ML。'
+     '国标定义的阈值是经过验证的安全边界，ML作为补充捕捉渐变异常。'),
 ]
 for q, a in qa:
     p = doc.add_paragraph()
@@ -180,6 +191,7 @@ for q, a in qa:
 
 # Save
 import os
+
 output_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'project_guide.docx')
 doc.save(output_path)
 print(f'Saved to {output_path}')

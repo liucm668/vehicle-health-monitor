@@ -16,7 +16,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
 
 
 @dataclass
@@ -98,7 +97,7 @@ class DBCParser:
         text = self.dbc_path.read_text(encoding="utf-8", errors="replace")
         lines = text.splitlines()
 
-        current_msg: Optional[MessageDef] = None
+        current_msg: MessageDef | None = None
 
         for line in lines:
             stripped = line.strip()
@@ -162,11 +161,11 @@ class DBCParser:
                     self.messages[msg_id].signals[sig_name].value_descriptions = val_desc
                 continue
 
-    def get_message(self, frame_id: int) -> Optional[MessageDef]:
+    def get_message(self, frame_id: int) -> MessageDef | None:
         """按CAN ID获取消息定义"""
         return self.messages.get(frame_id)
 
-    def get_signal(self, signal_name: str) -> Optional[SignalDef]:
+    def get_signal(self, signal_name: str) -> SignalDef | None:
         """按信号名获取信号定义（跨消息全局查找）"""
         return self._signal_index.get(signal_name)
 

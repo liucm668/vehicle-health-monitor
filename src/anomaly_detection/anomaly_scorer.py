@@ -22,7 +22,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
 
 from .rule_engine import AnomalyResult
 
@@ -34,7 +33,9 @@ class AlertLevel(Enum):
     CRITICAL = "critical"
 
     @classmethod
-    def from_score(cls, score: float, warning_threshold: float = 0.3, critical_threshold: float = 0.6) -> "AlertLevel":
+    def from_score(
+        cls, score: float, warning_threshold: float = 0.3, critical_threshold: float = 0.6
+    ) -> AlertLevel:
         if score >= critical_threshold:
             return cls.CRITICAL
         elif score >= warning_threshold:
@@ -50,7 +51,7 @@ class FusedAnomalyResult:
     final_score: float
     alert_level: AlertLevel
     rule_results: list[AnomalyResult] = field(default_factory=list)
-    ml_score: Optional[float] = None
+    ml_score: float | None = None
     reasons: list[str] = field(default_factory=list)
 
     @property
@@ -61,7 +62,10 @@ class FusedAnomalyResult:
         level_icon = {"normal": "✅", "warning": "⚠️", "critical": "🔴"}
         icon = level_icon.get(self.alert_level.value, "?")
         reasons_str = "; ".join(self.reasons) if self.reasons else "正常"
-        return f"{icon} [{self.alert_level.value.upper()}] {self.signal_name} score={self.final_score:.3f}: {reasons_str}"
+        return (
+            f"{icon} [{self.alert_level.value.upper()}] {self.signal_name} "
+            f"score={self.final_score:.3f}: {reasons_str}"
+        )
 
 
 class AnomalyScorer:
@@ -91,7 +95,7 @@ class AnomalyScorer:
         signal_name: str,
         timestamp: float,
         rule_results: list[AnomalyResult],
-        ml_score: Optional[float] = None,
+        ml_score: float | None = None,
     ) -> FusedAnomalyResult:
         """融合规则和ML结果
 
@@ -120,7 +124,9 @@ class AnomalyScorer:
             final_score = max_rule_score
 
         final_score = max(0.0, min(1.0, final_score))
-        alert_level = AlertLevel.from_score(final_score, self.warning_threshold, self.critical_threshold)
+        alert_level = AlertLevel.from_score(
+            final_score, self.warning_threshold, self.critical_threshold
+        )
 
         return FusedAnomalyResult(
             signal_name=signal_name,

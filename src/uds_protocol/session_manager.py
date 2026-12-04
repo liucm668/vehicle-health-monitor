@@ -15,16 +15,17 @@
 from __future__ import annotations
 
 import time
-from typing import Optional
 
-from .constants import SESSION_TYPE, DEFAULT_SESSION_TIMEOUT, EXTENDED_SESSION_TIMEOUT
+from .constants import DEFAULT_SESSION_TIMEOUT, EXTENDED_SESSION_TIMEOUT, SESSION_TYPE
 
 
 class SessionManager:
     """诊断会话管理器"""
 
     # Session timeout mapping
-    TIMEOUTS = {
+    # key 声明成 int 而非 SESSION_TYPE：后者是 IntEnum，而 self._current_session 存的是
+    # 从线上报文解析出的原始 int，写成 dict[SESSION_TYPE, float] 会让 .get(int, ...) 不匹配
+    TIMEOUTS: dict[int, float] = {
         SESSION_TYPE.DEFAULT: float("inf"),  # Default never times out
         SESSION_TYPE.PROGRAMMING: EXTENDED_SESSION_TIMEOUT,
         SESSION_TYPE.EXTENDED: EXTENDED_SESSION_TIMEOUT,

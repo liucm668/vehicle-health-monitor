@@ -11,9 +11,9 @@ Usage:
         print(frame)
 """
 
-from .base import CANFrame, CANDataSource
-from .virtual_ecu import VirtualECU
+from .base import CANDataSource, CANFrame
 from .log_replayer import LogReplayer
+from .virtual_ecu import VirtualECU
 
 __all__ = [
     "CANFrame",

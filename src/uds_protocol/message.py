@@ -8,10 +8,9 @@ UDS消息格式 (ISO 14229):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 
-from .constants import SID, NRC, POSITIVE_RESPONSE_OFFSET
+from .constants import NRC, POSITIVE_RESPONSE_OFFSET, SID
 
 
 @dataclass
@@ -26,7 +25,7 @@ class UdsRequest:
         return bytes([self.service_id, self.sub_function]) + self.data
 
     @classmethod
-    def from_bytes(cls, raw: bytes) -> "UdsRequest":
+    def from_bytes(cls, raw: bytes) -> UdsRequest:
         """从字节流解析"""
         if len(raw) < 2:
             raise ValueError(f"UDS request too short: {len(raw)} bytes")
@@ -56,7 +55,7 @@ class UdsResponse:
         return bytes([response_sid, self.sub_function]) + self.data
 
     @classmethod
-    def from_bytes(cls, raw: bytes) -> "UdsResponse":
+    def from_bytes(cls, raw: bytes) -> UdsResponse:
         if len(raw) < 2:
             raise ValueError(f"UDS response too short: {len(raw)} bytes")
         response_sid = raw[0]
@@ -87,7 +86,7 @@ class NegativeResponse:
         return bytes([0x7F, self.rejected_service_id, self.nrc])
 
     @classmethod
-    def from_bytes(cls, raw: bytes) -> "NegativeResponse":
+    def from_bytes(cls, raw: bytes) -> NegativeResponse:
         if len(raw) < 3 or raw[0] != 0x7F:
             raise ValueError(f"Invalid negative response: {raw.hex()}")
         nrc_val = raw[2]

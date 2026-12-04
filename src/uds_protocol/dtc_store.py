@@ -19,9 +19,8 @@ DTC状态掩码 (StatusMask, 1字节):
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import IntFlag
-from typing import Optional
 
 
 class DTCStatus(IntFlag):
@@ -58,7 +57,7 @@ class DTCEntry:
         return self.dtc_code.to_bytes(3, byteorder="big")
 
     @classmethod
-    def from_dtc_bytes(cls, dtc_bytes: bytes, status_mask: int = 0x08) -> "DTCEntry":
+    def from_dtc_bytes(cls, dtc_bytes: bytes, status_mask: int = 0x08) -> DTCEntry:
         """从3字节DTC创建"""
         if len(dtc_bytes) < 3:
             raise ValueError(f"DTC must be 3 bytes, got {len(dtc_bytes)}")
@@ -103,7 +102,7 @@ class DTCStore:
         """移除指定DTC"""
         return self._dtcs.pop(dtc_code, None) is not None
 
-    def get_dtc(self, dtc_code: int) -> Optional[DTCEntry]:
+    def get_dtc(self, dtc_code: int) -> DTCEntry | None:
         return self._dtcs.get(dtc_code)
 
     def get_all_dtcs(self) -> list[DTCEntry]:
@@ -156,10 +155,16 @@ class DTCStore:
         - P0B00: 辅助电池传感器电路
         """
         samples = [
-            DTCEntry(dtc_code=0x0A0800, status_mask=DTCStatus.CONFIRMED | DTCStatus.FAILED_SINCE_CLEAR),
+            DTCEntry(
+                dtc_code=0x0A0800,
+                status_mask=DTCStatus.CONFIRMED | DTCStatus.FAILED_SINCE_CLEAR,
+            ),
             DTCEntry(dtc_code=0x0A1F00, status_mask=DTCStatus.CONFIRMED),
             DTCEntry(dtc_code=0x0AFA00, status_mask=DTCStatus.PENDING | DTCStatus.TEST_FAILED),
-            DTCEntry(dtc_code=0x0B0000, status_mask=DTCStatus.CONFIRMED | DTCStatus.WARNING_INDICATOR),
+            DTCEntry(
+                dtc_code=0x0B0000,
+                status_mask=DTCStatus.CONFIRMED | DTCStatus.WARNING_INDICATOR,
+            ),
         ]
         for entry in samples:
             self.add_dtc(entry)

@@ -27,8 +27,9 @@ import queue
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any
 
 
 @dataclass
@@ -44,7 +45,7 @@ class MqttMessage:
         return json.dumps(self.payload, ensure_ascii=False)
 
     @classmethod
-    def from_json(cls, topic: str, json_str: str) -> "MqttMessage":
+    def from_json(cls, topic: str, json_str: str) -> MqttMessage:
         return cls(topic=topic, payload=json.loads(json_str))
 
 
@@ -75,7 +76,7 @@ class InProcessBroker(MessageBroker):
         self._queue: queue.Queue[MqttMessage] = queue.Queue(maxsize=max_queue_size)
         self._subscribers: list[tuple[str, Callable[[MqttMessage], None]]] = []
         self._running = False
-        self._dispatch_thread: Optional[threading.Thread] = None
+        self._dispatch_thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._stats = {"published": 0, "delivered": 0, "dropped": 0}
 
@@ -151,14 +152,16 @@ class MqttPublisher:
         self,
         broker: MessageBroker,
         vehicle_id: str = "veh001",
-        topic_prefix: Optional[str] = None,
+        topic_prefix: str | None = None,
     ):
         self.broker = broker
         self.vehicle_id = vehicle_id
         self.topic_prefix = topic_prefix or f"vehicle/{vehicle_id}"
         self._msg_count = 0
 
-    def publish_decoded(self, message_name: str, signals: dict[str, dict], timestamp: float) -> None:
+    def publish_decoded(
+        self, message_name: str, signals: dict[str, dict], timestamp: float
+    ) -> None:
         """发布解码后的信号数据"""
         payload = {
             "timestamp": timestamp,

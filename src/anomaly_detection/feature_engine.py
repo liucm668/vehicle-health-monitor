@@ -23,7 +23,6 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Optional
 
 
 @dataclass
@@ -63,7 +62,7 @@ class SlidingWindowFeatureEngine:
         self._timestamps: dict[str, deque] = {}
         self._counts: dict[str, int] = {}
 
-    def update(self, signal_name: str, value: float, timestamp: float) -> Optional[FeatureVector]:
+    def update(self, signal_name: str, value: float, timestamp: float) -> FeatureVector | None:
         """喂入一个新数据点，如果窗口满且到达step则返回特征向量"""
         if signal_name not in self._buffers:
             self._buffers[signal_name] = deque(maxlen=self.window_size)
@@ -85,7 +84,9 @@ class SlidingWindowFeatureEngine:
 
         return self._compute_features(signal_name, list(buf), list(ts_buf))
 
-    def _compute_features(self, signal_name: str, values: list[float], timestamps: list[float]) -> FeatureVector:
+    def _compute_features(
+        self, signal_name: str, values: list[float], timestamps: list[float]
+    ) -> FeatureVector:
         """从窗口数据计算特征"""
         n = len(values)
         mean = sum(values) / n
@@ -100,7 +101,10 @@ class SlidingWindowFeatureEngine:
 
         # Skewness proxy: (mean - median) / std
         sorted_vals = sorted(values)
-        median = sorted_vals[n // 2] if n % 2 == 1 else (sorted_vals[n // 2 - 1] + sorted_vals[n // 2]) / 2
+        if n % 2 == 1:
+            median = sorted_vals[n // 2]
+        else:
+            median = (sorted_vals[n // 2 - 1] + sorted_vals[n // 2]) / 2
         skewness_proxy = (mean - median) / std if std > 1e-9 else 0.0
 
         # Z-score of latest value
@@ -142,7 +146,7 @@ class SlidingWindowFeatureEngine:
             return 0.0
         return numerator / denominator
 
-    def reset(self, signal_name: Optional[str] = None) -> None:
+    def reset(self, signal_name: str | None = None) -> None:
         """重置缓冲区"""
         if signal_name:
             self._buffers.pop(signal_name, None)

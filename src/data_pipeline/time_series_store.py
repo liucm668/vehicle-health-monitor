@@ -24,7 +24,6 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Optional
 
 
 class TimeSeriesStore:
@@ -68,7 +67,7 @@ class TimeSeriesStore:
     """
 
     INSERT_SIGNAL_SQL = """
-        INSERT INTO signals (timestamp, vehicle_id, message_name, signal_name, value, unit, raw_value)
+    INSERT INTO signals (timestamp, vehicle_id, message_name, signal_name, value, unit, raw_value)
         VALUES (?, ?, ?, ?, ?, ?, ?)
     """
 
@@ -87,12 +86,12 @@ class TimeSeriesStore:
         self.batch_size = batch_size
         self.flush_interval_sec = flush_interval_sec
 
-        self._conn: Optional[sqlite3.Connection] = None
+        self._conn: sqlite3.Connection | None = None
         self._signal_buffer: list[tuple] = []
         self._alert_buffer: list[tuple] = []
         self._lock = threading.Lock()
         self._running = False
-        self._flush_thread: Optional[threading.Thread] = None
+        self._flush_thread: threading.Thread | None = None
 
         # Stats
         self._total_signals = 0
