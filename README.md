@@ -91,6 +91,10 @@ cd vehicle-health-monitor
 #    方式一（推荐，uv 更快且本机已装 uv 0.11）：
 uv venv .venv --python 3.12
 uv pip install --python .venv/Scripts/python.exe -e ".[dev,viz,ml]"
+#    ⚠ 若直连 pypi.org 超时（本机实测 126s 后 operation timed out），换国内镜像：
+#    Windows PowerShell:  $env:UV_DEFAULT_INDEX="https://pypi.tuna.tsinghua.edu.cn/simple"
+#    Linux / macOS:       export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+#    然后重跑上面的 uv pip install（pip 用户则加 -i <镜像地址>）
 #    方式二（标准 venv + pip）：
 python -m venv .venv
 source .venv/bin/activate  # Linux/Mac
