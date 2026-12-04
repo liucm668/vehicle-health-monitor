@@ -2,12 +2,10 @@
 
 > **Vehicle Health Monitor** — 基于CAN总线实时数据采集、边缘端轻量AI异常检测与UDS诊断集成的车辆状态监控系统
 
-[![CI](https://github.com/liucm668/vehicle-health-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/liucm668/vehicle-health-monitor/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![Tests](https://img.shields.io/badge/Tests-112%20passing-brightgreen)]()
-[![Coverage](https://codecov.io/gh/liucm668/vehicle-health-monitor/branch/main/graph/badge.svg)](https://codecov.io/gh/liucm668/vehicle-health-monitor)
-[![Status](https://img.shields.io/badge/Status-P6%20CI%2FCD-blue)]()
+[![Status](https://img.shields.io/badge/Status-P5%20done%20%7C%20P6%20planned-blue)]()
 
 ## 📋 项目概述
 
@@ -86,10 +84,14 @@ vehicle-health-monitor/
 
 ```bash
 # 1. 克隆仓库
-git clone https://github.com/YOUR_USERNAME/vehicle-health-monitor.git
+git clone https://github.com/liucm668/vehicle-health-monitor.git
 cd vehicle-health-monitor
 
 # 2. 创建虚拟环境并安装依赖
+#    方式一（推荐，uv 更快且本机已装 uv 0.11）：
+uv venv .venv --python 3.12
+uv pip install --python .venv/Scripts/python.exe -e ".[dev,viz,ml]"
+#    方式二（标准 venv + pip）：
 python -m venv .venv
 source .venv/bin/activate  # Linux/Mac
 # .venv\Scripts\activate   # Windows
@@ -119,10 +121,47 @@ streamlit run dashboard/app.py
 | P6 | OBD-II实车对接 + 云端部署（可选扩展） | - | ⏳ 计划中 |
 
 ### 测试统计
-```
+
+两种等价跑法，本机（Windows / CPython 3.12.10，`.venv` 由 uv 创建）实测：
+
+```bash
+# 方式一：pytest（推荐，需装 dev extra）
+python -m pytest tests -q
+# 112 passed in 32.24s                              ← 装了 scikit-learn，0 skip
+
+# 方式二：标准库 unittest —— 零额外依赖，裸环境也能跑
 python -m unittest discover -s tests -p "test_*.py"
-# Ran 112 tests in ~29s — OK (skipped=5)
+# Ran 112 tests in 29.4s — OK                       ← 装了 scikit-learn
+# Ran 112 tests in 29.2s — OK (skipped=5)           ← 未装 scikit-learn
+
+# 带覆盖率（.coverage / htmlcov/ 已在 .gitignore 中）
+python -m pytest tests --cov=src --cov-report=term-missing
 ```
+
+**关于裸环境那 5 个 skip**：全部来自 `TestIsolationForestDetector`
+（[tests/test_anomaly_detection.py:175](tests/test_anomaly_detection.py) 的 `@unittest.skipUnless(find_spec("sklearn"))` 门控），
+原因是没装 `scikit-learn`。装上即可 112 全跑、0 skip：
+
+```bash
+uv pip install --python .venv/Scripts/python.exe scikit-learn
+# 或者装完整 extra（需要 PEP 517 构建环境可用）：
+# uv pip install --python .venv/Scripts/python.exe -e ".[dev,viz,ml]"
+```
+
+### 依赖说明
+
+代码遵循「硬依赖最小化 + 惰性导入」原则，只有 `numpy` 是顶层 import 的硬依赖
+（[src/anomaly_detection/ml_detector.py:20](src/anomaly_detection/ml_detector.py)），
+其余按需拆分到 extras，未安装时会给出明确的 `ImportError` 提示而非崩溃：
+
+| extra | 包 | 代码位置 |
+|-------|-----|---------|
+| `ml` | scikit-learn | `ml_detector.py:24` IsolationForest |
+| `parquet` | pyarrow | `log_replayer.py:128` Parquet 回放 |
+| `viz` | streamlit, pandas | `dashboard/app.py` 看板 |
+| `hardware` | python-can | P6 实车对接预留（当前未 import） |
+| `mqtt` | paho-mqtt | 云端部署预留（当前用 InProcessBroker） |
+| `dev` | pytest, pytest-cov, ruff, mypy, pre-commit | 开发工具链 |
 
 ## 💼 简历撰写要点
 

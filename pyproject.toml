@@ -1,6 +1,6 @@
 [build-system]
 requires = ["setuptools>=68.0", "wheel"]
-build-backend = "setuptools.backends._legacy:_Backend"
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "vehicle-health-monitor"
@@ -10,7 +10,7 @@ readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 authors = [
-    {name = "Your Name", email = "your.email@example.com"},
+    {name = "liucm668", email = "student@hdu.edu.cn"},
 ]
 keywords = ["CAN bus", "vehicle diagnostics", "BMS", "anomaly detection", "OBD-II", "J1939"]
 classifiers = [
@@ -22,17 +22,35 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 
+# 唯一的硬依赖：src/anomaly_detection/ml_detector.py:20 顶层 `import numpy as np`。
+# 其余第三方库在代码里都是「惰性导入 + 明确 ImportError 提示」，按功能拆到 extras，
+# 这样 `pip install vehicle-health-monitor` 不会拖进 sklearn/pandas/streamlit。
 dependencies = [
-    "python-can>=4.3",
-    "cantools>=39.0",
-    "pandas>=2.1",
     "numpy>=1.25",
-    "scikit-learn>=1.3",
-    "pyarrow>=14.0",       # Parquet support
-    "loguru>=0.7",
 ]
 
 [project.optional-dependencies]
+# src/anomaly_detection/ml_detector.py:24 惰性导入 IsolationForest；
+# 未安装时 tests/test_anomaly_detection.py 的 TestIsolationForestDetector 会 skip(5)
+ml = [
+    "scikit-learn>=1.3",
+]
+# src/can_capture/log_replayer.py:128 / log_writer.py 的 Parquet 分支
+parquet = [
+    "pyarrow>=14.0",
+]
+# dashboard/app.py（Streamlit 看板 + pandas 取数）
+viz = [
+    "streamlit>=1.29",
+    "pandas>=2.1",
+]
+# P6 实车/云端对接预留；当前代码尚未 import
+hardware = [
+    "python-can>=4.3",
+]
+mqtt = [
+    "paho-mqtt>=1.6",
+]
 dev = [
     "pytest>=7.4",
     "pytest-cov>=4.1",
@@ -40,24 +58,37 @@ dev = [
     "mypy>=1.7",
     "pre-commit>=3.5",
 ]
-viz = [
-    "matplotlib>=3.8",
-    "plotly>=5.18",
-    "streamlit>=1.29",
-]
-mqtt = [
-    "paho-mqtt>=1.6",
-]
 all = [
-    "vehicle-health-monitor[dev,viz,mqtt]",
+    "vehicle-health-monitor[dev,viz,ml,parquet,hardware,mqtt]",
 ]
+
+# src-layout: 打包 src/ 下的 5 个顶层包
+# (can_parser / can_capture / data_pipeline / anomaly_detection / uds_protocol)
+# 注意：仓库内脚本与测试通过 sys.path 直接引用源码，安装并非运行前置条件。
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.ruff]
 target-version = "py310"
 line-length = 100
+extend-exclude = [".venv", "data", "backup"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# 这些入口文件必须先 sys.path.insert(.../src) 再 import 项目模块，
+# E402(module-import-not-at-top-of-file) 是刻意写法，不是坏味道。
+"scripts/*.py" = ["E402"]
+"dashboard/app.py" = ["E402"]
+"generate_doc.py" = ["E402"]
+"generate_knowledge_doc.py" = ["E402"]
+"tests/*.py" = ["E402"]
+
+[tool.ruff.lint.pep8-naming]
+# SESSION_TYPE / RESET_TYPE / DTC_SUBFUNCTION / SECURITY_LEVEL 是 UDS(ISO 14229)
+# 常量类，刻意沿用规范里的全大写写法；X 是 sklearn 特征矩阵惯例。
+ignore-names = ["SESSION_TYPE", "RESET_TYPE", "DTC_SUBFUNCTION", "SECURITY_LEVEL", "X"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -67,3 +98,20 @@ addopts = "-v --tb=short"
 python_version = "3.10"
 warn_return_any = true
 warn_unused_configs = true
+files = ["src"]
+# 第三方库（sklearn/can/cantools/streamlit 等）多数无内联类型存根
+ignore_missing_imports = true
+# src-layout 下 mypy 需要知道包根
+mypy_path = "src"
+explicit_package_bases = true
+
+[tool.coverage.run]
+source = ["src"]
+omit = ["tests/*", "scripts/*", "dashboard/*"]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]

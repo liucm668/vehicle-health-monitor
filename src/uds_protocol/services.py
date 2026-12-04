@@ -227,7 +227,7 @@ class ClearDiagnosticInformationService(BaseService):
             return self._nrc(NRC.INCORRECT_LENGTH)
 
         group_id = int.from_bytes(request.data[:3], byteorder="big")
-        cleared = dtc_store.clear_by_group(group_id)
+        dtc_store.clear_by_group(group_id)
 
         # Positive response has no additional data
         return UdsResponse(service_id=self.service_id, sub_function=0x00)

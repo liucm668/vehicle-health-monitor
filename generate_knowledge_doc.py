@@ -48,7 +48,7 @@ def add_table_from_rows(doc, header, rows):
     # Filter rows to match header column count
     valid_rows = [r[:ncols] for r in rows if len(r) >= ncols]
     if not valid_rows:
-        valid_rows = [[c if ci < len(r) else "" for ci in range(ncols)] for r in rows]
+        valid_rows = [[r[ci] if ci < len(r) else "" for ci in range(ncols)] for r in rows]
     table = doc.add_table(rows=1 + len(valid_rows), cols=ncols)
     table.style = "Light Grid Accent 1"
     
