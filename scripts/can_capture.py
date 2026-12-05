@@ -13,6 +13,16 @@ Usage:
 
     # 注入故障测试
     python scripts/can_capture.py --source virtual --fault-after 10 --fault-type cell_overvolt
+
+    # P6 实车对接：USB-CAN/OBD-II 适配器（Windows 串口）
+    python scripts/can_capture.py --source real --interface slcan --channel COM3 \
+        --bitrate 500000 --decode
+
+    # P6 实车对接：树莓派 / Linux SocketCAN（PiCAN、Waveshare CAN HAT）
+    python scripts/can_capture.py --source real --interface socketcan --channel can0 --decode
+
+    # 无硬件验证 real 通路：python-can 自带虚拟总线
+    python scripts/can_capture.py --source real --interface virtual --channel vcan0
 """
 
 from __future__ import annotations
@@ -26,7 +36,7 @@ from pathlib import Path
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.can_capture import LogReplayer, VirtualECU
+from src.can_capture import CANBusReader, LogReplayer, VirtualECU
 from src.can_capture.log_writer import CANLogWriter
 from src.can_parser import CANDecoder, DBCParser
 
@@ -34,7 +44,6 @@ from src.can_parser import CANDecoder, DBCParser
 # 所以入口处统一把标准输出切到 UTF-8。
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -44,9 +53,9 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument(
         "--source", "-s",
-        choices=["virtual", "replay"],
+        choices=["virtual", "replay", "real"],
         default="virtual",
-        help="数据源类型 (default: virtual)",
+        help="数据源类型：virtual=仿真ECU, replay=回放日志, real=真实CAN总线 (default: virtual)",
     )
     parser.add_argument(
         "--dbc",
@@ -81,6 +90,36 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="回放模式的输入日志文件路径",
     )
+
+    # ---- P6 实车对接参数（仅 --source real 生效）----
+    # 这里不用 argparse choices 限制：python-can 支持 22 种接口，写死会挡住
+    # vector/ixxat/gs_usb 等合法值。接口名是否合法交给 CANBusReader.open() 校验，
+    # 它会把 python-can 真正支持的接口全列出来，比 argparse 的报错更有用。
+    parser.add_argument(
+        "--interface",
+        default="slcan",
+        help="python-can 接口名，常用: slcan(USB-CAN适配器) / socketcan(树莓派,Linux) / "
+             "pcan / kvaser / vector / gs_usb / virtual(无硬件自测) (default: slcan)",
+    )
+    parser.add_argument(
+        "--channel",
+        default=None,
+        help="CAN 通道：slcan 填串口号(COM3, /dev/ttyUSB0)，socketcan 填网卡名(can0)，"
+             "virtual 任意字符串。不填则按 interface 取合理默认值",
+    )
+    parser.add_argument(
+        "--bitrate",
+        type=int,
+        default=500000,
+        help="CAN 总线波特率 bit/s (default: 500000，乘用车量产网主流速率)",
+    )
+    parser.add_argument(
+        "--recv-timeout",
+        type=float,
+        default=1.0,
+        help="单次总线读取超时秒数，决定 Ctrl+C 的响应灵敏度 (default: 1.0)",
+    )
+
     parser.add_argument(
         "--realtime",
         action="store_true",
@@ -154,6 +193,33 @@ def main() -> None:
             speed_factor=args.speed,
         )
         print(f"📂 日志回放: {args.input} | 速度: {args.speed}x")
+    elif args.source == "real":
+        # channel 留 None 交给 CANBusReader.open() 处理：它知道每个接口的默认通道，
+        # 也能按「缺库 → 接口名非法 → 缺 channel → 设备打不开」的优先级报错。
+        # 在脚本层抢先兜底会打乱这个顺序，让 --interface bogus 报出「没有默认通道」。
+        source = CANBusReader(
+            interface=args.interface,
+            channel=args.channel,
+            bitrate=args.bitrate,
+            recv_timeout=args.recv_timeout,
+            duration=args.duration,
+        )
+        # 提前 open()：硬件问题（没插适配器、串口被占用、缺 pyserial）要立刻给出
+        # 可读提示，而不是等 with 语句里抛一屏 traceback。CANBusReader.open() 幂等，
+        # 后面 with source: 再调一次不会重建设备句柄。
+        try:
+            source.open()
+        except (ImportError, ValueError, RuntimeError) as exc:
+            print(f"❌ 无法打开CAN接口: {exc}")
+            sys.exit(1)
+
+        print(
+            f"🔌 真实CAN总线 | interface: {args.interface} "
+            f"| channel: {source.resolved_channel} | bitrate: {args.bitrate} bit/s"
+        )
+        hint = CANBusReader.INTERFACE_HINTS.get(args.interface)
+        if hint:
+            print(f"   ℹ️  {hint}")
     else:
         print(f"❌ 未知数据源: {args.source}")
         sys.exit(1)
@@ -237,6 +303,11 @@ def main() -> None:
         print(f"   速率:   {rate:.1f} Hz")
         if writer:
             print(f"   写入:   {writer.frames_written} frames ({writer.rate_hz:.1f} Hz)")
+        if isinstance(source, CANBusReader):
+            st = source.stats
+            print(f"   接口:   {st['interface']} / {st['channel']} @ {st['bitrate']} bit/s")
+            if st["errors"]:
+                print(f"   总线错误: {st['errors']} 次 | 最后一次: {st['last_error']}")
         print(f"{'='*50}")
 
 

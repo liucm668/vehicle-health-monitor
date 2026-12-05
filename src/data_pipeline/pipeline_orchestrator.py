@@ -238,7 +238,9 @@ class PipelineOrchestrator:
             "publisher_messages": self.publisher.messages_published,
             "subscriber_messages": self._subscriber.messages_received if self._subscriber else 0,
             "store": self.store.stats,
-            "broker": self.broker.stats if isinstance(self.broker, InProcessBroker) else {},
+            # MessageBroker.stats 有默认空实现，InProcessBroker / MqttBroker 各自覆盖，
+            # 所以这里直接取即可，不必再 isinstance 判断具体 broker 类型
+            "broker": self.broker.stats,
         }
         if self._anomaly_enabled:
             result["anomaly_detection"] = dict(self._anomaly_stats)

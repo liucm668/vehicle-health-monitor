@@ -12,10 +12,12 @@ Usage:
 """
 
 from .base import CANDataSource, CANFrame
+from .can_bus_reader import CANBusReader
 from .log_replayer import LogReplayer
 from .virtual_ecu import VirtualECU
 
 __all__ = [
+    "CANBusReader",
     "CANFrame",
     "CANDataSource",
     "VirtualECU",

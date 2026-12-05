@@ -16,7 +16,8 @@
 - [第六章 P3 AI异常检测](#第六章-p3-ai异常检测)
 - [第七章 P4 Dashboard集成](#第七章-p4-dashboard集成)
 - [第八章 P5 UDS诊断协议](#第八章-p5-uds诊断协议)
-- [第九章 工程能力总结](#第九章-工程能力总结)
+- [第九章 P6 实车与云端对接](#第九章-p6-实车与云端对接)
+- [第十章 工程能力总结](#第十章-工程能力总结)
 
 ---
 
@@ -1016,40 +1017,276 @@ if DTCStatus.CONFIRMED in status:
 
 ---
 
-## 第九章 工程能力总结
+## 第九章 P6 实车与云端对接
 
-### 9.1 项目技术栈一览
+### 9.1 为什么要有「适配层」：可替换性设计
+
+P1 到 P5 全程用 `VirtualECU` 造数据、用 `InProcessBroker` 传消息，一行真实硬件代码都没有。
+但主循环、管道编排、看板**从头到尾没为这件事改过一行** —— 因为 P1 就把接口定死了：
+
+```python
+# src/can_capture/base.py
+class CANDataSource(ABC):
+    @abstractmethod
+    def open(self) -> None: ...
+    @abstractmethod
+    def close(self) -> None: ...
+    @abstractmethod
+    def stream(self) -> Iterator[CANFrame]: ...
+```
+
+于是同一份消费代码可以挂三种数据源，P6 只是把第三种补上：
+
+| 实现 | 用途 | 依赖 |
+|------|------|------|
+| `VirtualECU` | 开发/演示，5 工况 + 3 故障注入 | 零依赖 |
+| `LogReplayer` | 回归测试，回放 CSV/Parquet 历史日志 | pyarrow（可选） |
+| `CANBusReader` | **P6 新增**：实车 / OBD-II / CAN 分析仪 | python-can |
+
+**📌 项目代码对照** (`src/can_capture/__init__.py`)：模块 docstring 从 P1 起就写了
+「`CANBusReader`: python-can适配层，对接真实OBD-II/CAN分析仪」，但 `__all__` 里一直没有它。
+P6 的第一件事不是写新功能，而是**把文档里承诺过的东西兑现** —— 这种「文档先行、实现补位」的
+欠账在长期项目里很常见，识别它的方法是 grep 类名，看命中数是不是全在注释里。
+
+### 9.2 CANBusReader：把 python-can 包成项目自己的形状
+
+python-can 支持 22 种 interface（`can.VALID_INTERFACES` 实测），从几十块的 USB-CAN
+到 Vector 专业设备都在里面。适配层要解决三个问题：
+
+**① 惰性 import，别让可选依赖变成硬依赖**
+
+```python
+@staticmethod
+def _require_can() -> Any:
+    try:
+        import can
+    except ImportError:
+        raise ImportError(
+            "python-can is required for real CAN bus capture: pip install python-can"
+        )
+    return can
+```
+
+没装 python-can 的人照样能 `import can_capture`、跑仿真、跑测试 —— 这是本项目从 P1
+贯穿到 P6 的原则：**只有 numpy 是顶层硬依赖**，其余全部惰性导入 + 给可读的安装提示。
+
+**② 四级错误提示，让最常见的错最先被说清楚**
+
+`open()` 里的检查顺序是刻意的，报错优先级 = 用户犯错概率：
+
+| 顺序 | 报错 | 典型场景 |
+|------|------|---------|
+| 1 | `ImportError: pip install python-can` | 没装库 |
+| 2 | `ValueError: 未知的 CAN interface 'xxx'` + 列出 22 个合法名 | 接口名手误 |
+| 3 | `ValueError: 必须显式指定 channel` + 列出默认值对照 | 用了 etas/ixxat 这类无默认通道的接口 |
+| 4 | `RuntimeError: 初始化失败` + 原始异常 | 设备没插、串口被占用 |
+
+`DEFAULT_CHANNELS` 表放在**适配层而不是脚本里**，就是为了保住这个顺序 —— 一开始把兜底
+写在 `scripts/can_capture.py`，结果 `--interface bogus_iface` 报出来的是「没有默认通道」，
+把最该提示的「接口名写错了」盖住了。
+
+**③ `data` 必须复制成 `bytes`**
+
+```python
+data=bytes(msg.data),  # python-can 给的是 bytearray
+```
+
+`can.Message.data` 实测是 `bytearray` 不是 `bytes`。有些驱动会**复用同一块缓冲区**，
+如果不复制，之前 yield 出去的帧会被后面的帧悄悄改写 —— 这种 bug 在单步调试时永远复现不了，
+因为一停下来缓冲区就不动了。
+
+**④ 采集时长必须用单调时钟，而且要压在 recv 上**
+
+```python
+deadline = None if self.duration is None else time.monotonic() + self.duration
+...
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        break
+    timeout = min(self.recv_timeout, remaining)   # 别让 recv 睡过头
+    msg = bus.recv(timeout=timeout)
+```
+
+两个坑：
+- 用 `time.time()` 会被 NTP 校时拨动，长时间采集可能提前结束或永不结束 → 用 `monotonic()`
+- **时长检查不能写在 `for frame in source.stream():` 循环体里**。原来的 `scripts/can_capture.py`
+  就是这么写的，仿真 ECU 每周期必产帧所以从来没暴露；接真实总线时只要总线上没有报文，
+  循环体一次都不执行，`--duration 2` 就变成永久阻塞。所以 deadline 必须下沉到适配层。
+
+### 9.3 MqttBroker：从进程内队列到真实 broker
+
+`mqtt_bridge.py` 的模块 docstring 从 P2 起就写着「提供进程内MQTT模拟器和真实paho-mqtt
+适配器的统一接口……部署时切换到真实broker只需改配置」，但真实适配器一直不存在。P6 补上
+`mqtt_real_broker.py`，与 `InProcessBroker` 实现同一个 `MessageBroker` ABC：
+
+```python
+# 单机开发
+PipelineOrchestrator(InProcessBroker(), store)
+# 云端部署 —— 只换这一个实参
+PipelineOrchestrator(MqttBroker(host="mqtt.example.com", port=1883), store)
+```
+
+**① paho-mqtt 1.x / 2.x 双兼容**
+
+2.0 是不兼容升级：`Client()` 第一个参数变成了强制的 `callback_api_version`，回调签名也多了一个
+`properties`。用探测而不是版本判断来兼容：
+
+```python
+callback_api_version = getattr(mc, "CallbackAPIVersion", None)
+if callback_api_version is not None:          # 2.x
+    self._api_version = 2
+    self._client = mc.Client(callback_api_version=callback_api_version.VERSION2, ...)
+else:                                         # 1.x
+    self._api_version = 1
+    self._client = mc.Client(client_id=..., ...)
+```
+
+回调统一用 `*args` 接，因为**两代形态下 `args[1]` 恰好都是结果码**：
+1.x 是 `on_connect(client, userdata, flags, rc)`，2.x 是 `on_connect(client, userdata, flags, reason_code, properties)`。
+
+**② 重连后必须自己重放订阅**
+
+```python
+def _on_connect(self, client, userdata, *args):
+    ...
+    self._resubscribe()      # paho 重连后 broker 不会替你恢复订阅
+```
+
+这是真实 broker 与进程内队列最本质的区别：`InProcessBroker` 的订阅表在自己内存里，
+永远不丢；而 MQTT 的订阅状态在 broker 上，网络一断就没了。不重放的话，掉线一次就
+**永久收不到数据，而且不报错** —— 这类静默失效在车联网场景里比崩溃危险得多。
+
+同理，`reconnects` 计数不能用 `was_connected = self._connected` 判断：paho 的重连序列是
+`on_disconnect → on_connect`，进 `_on_connect` 时 `_connected` 已经被置回 False 了，
+计数器永远是 0。要单独维护 `_ever_connected`。
+
+**③ 失败语义对齐，上层代码才不用改**
+
+`InProcessBroker.publish()` 在队列满时 `_stats["dropped"] += 1` 然后返回，不抛异常。
+`MqttBroker.publish()` 在未连接时也照做：
+
+```python
+if self._client is None or not self._connected:
+    self._stats["dropped"] += 1
+    return
+```
+
+顺带一个陷阱：**不要调用 `MQTTMessageInfo.is_published()`**。未连接时它会抛
+`RuntimeError: Message publish failed: The client is not currently connected.`，
+而我们要的恰恰是「未连接时安静地计入 dropped」。
+
+**④ 启动要「连不上就失败」，不要「连不上就静默丢数据」**
+
+```python
+if not self._connect_event.wait(timeout=self.connect_timeout):
+    self.stop()
+    raise ConnectionError(...)
+```
+
+`connect_async` + `loop_start` 是非阻塞的，不等待的话 `start()` 会立刻返回成功，
+然后所有消息静默进 dropped。部署时这种「看起来在跑其实一条没发出去」最难查。
+
+### 9.4 测试策略：四层，让「没装依赖」也是一种被测状态
+
+`tests/test_mqtt_real_broker.py` 46 个用例分四层，`tests/test_can_bus_reader.py` 26 个同构：
+
+| 层 | 门控 | 测什么 |
+|----|------|--------|
+| 纯函数 | 无 | `_reason_is_success` 对 int / ReasonCode / None / 垃圾输入的判定 |
+| **缺依赖** | 无（任何环境都跑） | `sys.modules` 里塞 `None` 模拟没装库，断言给出 `pip install xxx` 提示 |
+| 测试替身 | `skipUnless(HAS_PAHO)` | `FakePahoClient` 驱动回调，覆盖重连、重订阅、错误帧、并发 |
+| **真 TCP** | `skipUnless(HAS_AMQTT and HAS_PAHO)` | 进程内起 amqtt broker，走完整 MQTT 协议栈 |
+
+第二层是最容易被跳过、但最有价值的一层：它保证**裸环境 `python -m unittest` 不会因为
+ImportError 崩掉**，而是 skip 掉 34 个用例、剩下 124 个照跑。
+
+```python
+@contextlib.contextmanager
+def fake_paho(api_version=2):
+    paho = types.ModuleType("paho"); paho.__path__ = []
+    mc = types.ModuleType("paho.mqtt.client")
+    if api_version == 2:
+        mc.CallbackAPIVersion = SimpleNamespace(VERSION1=..., VERSION2=...)
+    with mock.patch.dict(sys.modules, {"paho": paho, "paho.mqtt": ..., "paho.mqtt.client": mc}):
+        yield mc
+```
+
+第四层的真 TCP 用例有个必须绕开的死锁：**amqtt 不能和 paho 跑在同一个线程的同一个
+event loop 里**。paho 的 `connect_async` + `Event.wait()` 是同步阻塞调用，而 amqtt 处理
+CONNECT 报文依赖 asyncio loop 转起来 —— 同线程就是互相等待，5 秒后超时报
+`ConnectionError: 5.0s 内未能连上 MQTT broker`，看起来像连接失败，其实是自己把自己锁死了。
+
+```python
+def _run(self):
+    loop = asyncio.new_event_loop()          # 独立线程 + 独立事件循环
+    asyncio.set_event_loop(loop)
+    loop.run_until_complete(self.broker.start())
+    self.ready.set()                          # threading.Event 通知主线程
+    loop.run_until_complete(self.stop_event.wait())
+    loop.run_until_complete(self.broker.shutdown())
+```
+
+### 9.5 P6 踩坑记录
+
+| 坑 | 现象 | 根因与修法 |
+|----|------|-----------|
+| `--duration` 死等 | 静默总线上 `--duration 2` 挂死 90s | 时长检查写在 for 循环体内；下沉到适配层用 monotonic deadline |
+| 报错优先级错位 | 接口名写错却提示「没有默认通道」 | 默认通道表从脚本移进 `CANBusReader.DEFAULT_CHANNELS` |
+| `reconnects` 恒为 0 | 重连统计不涨 | `on_disconnect` 先把 `_connected` 置 False；改用 `_ever_connected` |
+| 主动 stop 弄脏 `last_error` | 正常关闭后显示「disconnected: 0」 | `on_disconnect` 里只在原因码非 0 时记录 |
+| `assertGreater(uptime, 0.0)` 偶发失败 | Windows 上刚 start 完 uptime 是 0.0 | `time.monotonic()` 精度约 15.6ms；改 `assertGreaterEqual` |
+| `publish_alert` 不计数 | `messages_published` 少算所有告警 | **既存 bug**，P6 测试顺带抓出；补 `self._msg_count += 1` |
+| amqtt 降级 websockets | streamlit 的 websockets 17.4 → 15.0.1 | amqtt 硬 pin；实测 streamlit 要求 `<18,>=12.0.0`，15.0.1 两边都满足 |
+| Windows 控制台崩溃 | demo 脚本 print ✅ 直接 `UnicodeEncodeError` | **既存 bug**；入口处 `sys.stdout.reconfigure(encoding="utf-8")` |
+
+最后两条值得单独说：amqtt 只是测试依赖，却因为硬 pin 影响了运行时依赖树 —— 所以它被
+单独放进 `testbroker` extra，而不是塞进 `dev`。**依赖分组不是按「开发时要不要」分，
+是按「谁会被它连累」分。**
+
+---
+
+## 第十章 工程能力总结
+
+### 10.1 项目技术栈一览
 
 | 层级 | 技术 | 简历关键词 |
 |------|------|-----------|
 | CAN解析 | 手写DBC Parser + 位运算解码 | SAE J1939, DBC Protocol |
-| 数据采集 | VirtualECU + LogReplay | HIL仿真, SIL测试 |
-| 数据传输 | InProcess Pub/Sub | MQTT, 消息中间件 |
+| 数据采集 | VirtualECU + LogReplay + **CANBusReader(python-can)** | HIL仿真, SIL测试, OBD-II |
+| 数据传输 | InProcess Pub/Sub + **MqttBroker(paho-mqtt)** | MQTT, 消息中间件, 云端部署 |
 | 时序存储 | SQLite WAL + Parquet | TSDB, 批量写入优化 |
 | 异常检测 | 规则引擎 + IsolationForest | ISO 26262, GB/T 38661 |
 | 诊断协议 | UDS ISO 14229全栈实现 | OBD-II, DTC管理 |
 | 可视化 | Streamlit Dashboard | 实时监控, 数据看板 |
-| 测试 | unittest 112个用例 | TDD, 覆盖率 |
+| 测试 | unittest 185个用例（裸环境124 + 依赖门控61） | TDD, 覆盖率, 测试替身 |
 
-### 9.2 面试话术要点
+### 10.2 面试话术要点
 
 1. **不要说"我用了Python"** → 说"基于SAE J1939标准实现了CAN报文解析链路"
 2. **不要说"做了异常检测"** → 说"设计了规则+ML融合的BMS异常评分体系，符合GB/T 38661"
 3. **不要说"用了SQLite"** → 说"设计了WAL模式下的批量写入时序存储，支撑实时查询"
-4. **强调踩坑经历**：大小端位提取bug、12位非对齐信号、sandbox权限问题——这些证明你真的动手做过
+4. **不要说"接了python-can"** → 说"用抽象基类把仿真/回放/实车三种数据源统一到 `CANDataSource`，
+   换硬件不改主循环；适配层做了四级错误提示和 monotonic 采集时限"
+5. **不要说"用了MQTT"** → 说"`InProcessBroker` 与 `MqttBroker` 实现同一 ABC，
+   处理了 paho 1.x/2.x 回调签名差异和重连后订阅丢失，失败语义对齐到 dropped 计数"
+6. **强调踩坑经历**：大小端位提取bug、12位非对齐信号、`bytearray` 缓冲区复用、
+   静默总线上 `--duration` 死等、amqtt 与 paho 同线程事件循环互锁、
+   Windows 控制台 GBK 打印 emoji 崩溃——这些证明你真的动手做过
 
-### 9.3 后续提升方向
+### 10.3 后续提升方向
 
-| 方向 | 具体行动 | 难度 |
-|------|---------|------|
-| 接入真实硬件 | 买USB-CAN适配器(PCAN/Kvaser)，替换VirtualECU | ⭐⭐ |
-| 真MQTT | 部署Mosquitto，替换InProcessBroker | ⭐⭐ |
-| 真TSDB | 接入InfluxDB/TDengine，替换SQLite | ⭐⭐⭐ |
-| Docker化 | 编写docker-compose.yml一键部署 | ⭐⭐ |
-| CI/CD | GitHub Actions自动测试+发布 | ⭐⭐ |
-| 更多UDS服务 | 实现WriteDataByIdentifier(0x2E)、RoutineControl(0x31) | ⭐⭐⭐ |
+| 方向 | 具体行动 | 难度 | 状态 |
+|------|---------|------|------|
+| ~~接入真实硬件~~ | ~~买USB-CAN适配器，替换VirtualECU~~ | ⭐⭐ | ✅ P6 已完成（`CANBusReader`，22种interface） |
+| ~~真MQTT~~ | ~~部署Mosquitto，替换InProcessBroker~~ | ⭐⭐ | ✅ P6 已完成（`MqttBroker`，paho 1.x/2.x） |
+| 实车验证 | 拿真实USB-CAN适配器跑通 OBD-II 0x7DF 功能寻址，采集一段真实报文补进 `data/sample_can_logs/` | ⭐⭐ | ⏳ 缺硬件 |
+| 真实DBC | 用整车厂通信矩阵替换 1430B 的 `sample_powertrain.dbc`（当前只有 3 条报文） | ⭐ | ⏳ 缺数据 |
+| 真TSDB | 接入InfluxDB/TDengine，替换SQLite | ⭐⭐⭐ | ⏳ |
+| Docker化 | 编写docker-compose.yml一键部署（broker + 管道 + dashboard） | ⭐⭐ | ⏳ |
+| 更多UDS服务 | 实现WriteDataByIdentifier(0x2E)、RoutineControl(0x31) | ⭐⭐⭐ | ⏳ |
+| UDS over CAN | 把 `uds_client` 挂到 `CANBusReader` 上，走 ISO-TP 分段传输（当前是进程内直连） | ⭐⭐⭐ | ⏳ |
 
 ---
 
-> 📝 **文档版本**: v1.0 | **最后更新**: 2026-12-03
+> 📝 **文档版本**: v1.1 | **最后更新**: 2026-12-05
 > **配套仓库**: https://github.com/liucm668/vehicle-health-monitor

@@ -49,6 +49,27 @@ class MqttMessage:
         return cls(topic=topic, payload=json.loads(json_str))
 
 
+def topic_matches(pattern: str, topic: str) -> bool:
+    """MQTT topic匹配规则: + 匹配单层, # 匹配多层
+
+    提取成模块级函数是为了让真实 broker 适配器（mqtt_real_broker.MqttBroker）复用同一套
+    匹配语义——即使真 broker 已在服务端做过订阅过滤，本地仍需按 pattern 把消息分发给
+    对应的多个回调，两边规则必须一致，否则换 broker 会改变投递行为。
+    """
+    pattern_parts = pattern.split("/")
+    topic_parts = topic.split("/")
+
+    for i, pp in enumerate(pattern_parts):
+        if pp == "#":
+            return True  # # matches everything after
+        if i >= len(topic_parts):
+            return False
+        if pp != "+" and pp != topic_parts[i]:
+            return False
+
+    return len(pattern_parts) == len(topic_parts)
+
+
 class MessageBroker(ABC):
     """消息代理抽象基类"""
 
@@ -63,6 +84,11 @@ class MessageBroker(ABC):
 
     @abstractmethod
     def stop(self) -> None: ...
+
+    @property
+    def stats(self) -> dict[str, Any]:
+        """运行统计。默认空实现，子类按需覆盖（InProcessBroker/MqttBroker 都有）"""
+        return {}
 
 
 class InProcessBroker(MessageBroker):
@@ -120,19 +146,12 @@ class InProcessBroker(MessageBroker):
 
     @staticmethod
     def _topic_matches(pattern: str, topic: str) -> bool:
-        """MQTT topic匹配规则: + 匹配单层, # 匹配多层"""
-        pattern_parts = pattern.split("/")
-        topic_parts = topic.split("/")
+        """MQTT topic匹配规则: + 匹配单层, # 匹配多层
 
-        for i, pp in enumerate(pattern_parts):
-            if pp == "#":
-                return True  # # matches everything after
-            if i >= len(topic_parts):
-                return False
-            if pp != "+" and pp != topic_parts[i]:
-                return False
-
-        return len(pattern_parts) == len(topic_parts)
+        保留此静态方法是为了兼容既有调用方（tests/test_data_pipeline.py 直接测它），
+        实现已统一到模块级 topic_matches()。
+        """
+        return topic_matches(pattern, topic)
 
     @property
     def stats(self) -> dict[str, int]:
@@ -191,6 +210,9 @@ class MqttPublisher:
             payload=payload,
         )
         self.broker.publish(msg)
+        # 与 publish_decoded 保持一致：漏了这一行会让 messages_published 少算所有告警，
+        # 而 PipelineOrchestrator 正是靠它对外汇报发出去多少条消息
+        self._msg_count += 1
 
     @property
     def messages_published(self) -> int:

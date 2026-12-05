@@ -44,10 +44,15 @@ viz = [
     "streamlit>=1.29",
     "pandas>=2.1",
 ]
-# P6 实车/云端对接预留；当前代码尚未 import
+# P6 实车对接：src/can_capture/can_bus_reader.py 惰性导入 python-can
+# pyserial 是 python-can 的 slcan/serial 后端（低成本 USB-CAN、OBD-II 适配器）的运行期依赖，
+# 缺它时打开接口会抛 CanInterfaceNotImplementedError: The serial module is not installed
 hardware = [
     "python-can>=4.3",
+    "pyserial>=3.5",
 ]
+# P6 云端部署：src/data_pipeline/mqtt_real_broker.py 惰性导入 paho.mqtt.client
+# 2.x 相对 1.x 是不兼容升级（Client 首个参数变成 callback_api_version），代码已同时兼容
 mqtt = [
     "paho-mqtt>=1.6",
 ]
@@ -58,8 +63,15 @@ dev = [
     "mypy>=1.7",
     "pre-commit>=3.5",
 ]
+# 仅测试用：起一个进程内真 MQTT broker，让 tests/test_mqtt_real_broker.py 的
+# 端到端用例走真实 TCP 协议栈，而不是只对着测试替身自证。运行时不需要。
+# 注意 amqtt 硬 pin websockets==15.0.1，会把 viz 里的 websockets 降级，
+# 但 streamlit 要求 websockets<18,>=12.0.0，15.0.1 同时满足两边，实测不冲突。
+testbroker = [
+    "amqtt>=0.12",
+]
 all = [
-    "vehicle-health-monitor[dev,viz,ml,parquet,hardware,mqtt]",
+    "vehicle-health-monitor[dev,viz,ml,parquet,hardware,mqtt,testbroker]",
 ]
 
 # src-layout: 打包 src/ 下的 5 个顶层包

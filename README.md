@@ -4,8 +4,8 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-112%20passing-brightgreen)]()
-[![Status](https://img.shields.io/badge/Status-P5%20done%20%7C%20P6%20planned-blue)]()
+[![Tests](https://img.shields.io/badge/Tests-185%20passing-brightgreen)]()
+[![Status](https://img.shields.io/badge/Status-P6%20done-blue)]()
 
 ## 📋 项目概述
 
@@ -29,6 +29,7 @@
 - **AI异常检测**: GB/T 38661规则引擎 + 滑动窗口特征工程 + Isolation Forest融合评分
 - **UDS诊断协议**: ISO 14229完整实现（7个核心服务），会话状态机 + DTC状态位掩码 + 安全访问
 - **可视化看板**: Streamlit实时监控面板，信号波形 + 异常趋势 + 告警分析一体化展示
+- **实车/云端对接**: `CANBusReader`(python-can 适配层，22 种接口) 与 `MqttBroker`(真实 MQTT broker)，与 `VirtualECU`/`InProcessBroker` 实现同一套抽象基类，换实现类即可从单机仿真切到实车+云端，上层代码零改动
 
 ## 🎯 对标岗位
 
@@ -46,12 +47,15 @@ vehicle-health-monitor/
 │   ├── can_parser/          # P1: CAN总线数据解析
 │   │   ├── dbc_parser.py    # 手写DBC解析引擎 (BO_/SG_/CM_/VAL_)
 │   │   └── can_decoder.py   # 报文解码器（LE位提取 + 物理值转换）
-│   ├── can_capture/         # P1: CAN实时采集
+│   ├── can_capture/         # P1: CAN实时采集 + P6: 实车对接
+│   │   ├── base.py          # CANFrame 数据类 + CANDataSource 抽象基类
 │   │   ├── virtual_ecu.py   # 虚拟ECU仿真器（5工况 + 3故障注入）
 │   │   ├── log_replayer.py  # CSV/Parquet日志回放
-│   │   └── log_writer.py    # 带轮转的CAN日志记录器
+│   │   ├── log_writer.py    # 带轮转的CAN日志记录器
+│   │   └── can_bus_reader.py # P6: python-can适配层（22种interface，实车/OBD-II）
 │   ├── data_pipeline/       # P2: 数据采集与存储管道
-│   │   ├── mqtt_bridge.py   # InProcessBroker消息队列（主题通配符匹配）
+│   │   ├── mqtt_bridge.py   # InProcessBroker消息队列（主题通配符匹配）+ MqttPublisher/Subscriber
+│   │   ├── mqtt_real_broker.py # P6: 真实MQTT broker（paho-mqtt 1.x/2.x 双兼容）
 │   │   ├── time_series_store.py  # SQLite WAL时序存储（批量写入+周期刷新）
 │   │   ├── query_api.py     # 信号查询API（时间/信号/车辆多维过滤）
 │   │   └── pipeline_orchestrator.py  # CAN→MQTT→Store管道编排
@@ -70,7 +74,7 @@ vehicle-health-monitor/
 │       └── uds_client.py    # 高层诊断API
 ├── dashboard/
 │   └── app.py               # Streamlit实时监控面板（v0.3 含AI异常分析）
-├── tests/                   # 单元测试 (112 tests)
+├── tests/                   # 单元测试 (185 tests)
 ├── data/dbc_files/          # DBC通信矩阵文件
 ├── scripts/                 # 演示脚本
 │   ├── can_capture.py       # CAN采集CLI工具
@@ -90,7 +94,7 @@ cd vehicle-health-monitor
 # 2. 创建虚拟环境并安装依赖
 #    方式一（推荐，uv 更快且本机已装 uv 0.11）：
 uv venv .venv --python 3.12
-uv pip install --python .venv/Scripts/python.exe -e ".[dev,viz,ml]"
+uv pip install --python .venv/Scripts/python.exe -e ".[dev,viz,ml,hardware,mqtt]"
 #    ⚠ 若直连 pypi.org 超时（本机实测 126s 后 operation timed out），换国内镜像：
 #    Windows PowerShell:  $env:UV_DEFAULT_INDEX="https://pypi.tuna.tsinghua.edu.cn/simple"
 #    Linux / macOS:       export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
@@ -100,11 +104,17 @@ python -m venv .venv
 source .venv/bin/activate  # Linux/Mac
 # .venv\Scripts\activate   # Windows
 
-# 3. 运行全部测试 (112 tests, ~29s)
+# 3. 运行全部测试 (185 tests, ~41s；可选依赖缺失时相应用例 skip)
 python -m unittest discover -s tests -p "test_*.py" -v
 
 # 4. 运行演示脚本
 python scripts/can_capture.py --source virtual --scenario mixed --duration 5
+#    接真实 OBD-II / CAN 分析仪（需 pip install python-can pyserial）：
+# python scripts/can_capture.py --source real --interface slcan --channel COM3 --bitrate 500000 --duration 10 --decode
+#    树莓派/Linux 上的 SocketCAN：
+# python scripts/can_capture.py --source real --interface socketcan --channel can0 --duration 10 --decode
+#    没硬件也想验证链路，用 python-can 自带的虚拟总线：
+# python scripts/can_capture.py --source real --interface virtual --channel vcan0 --duration 5 --decode
 python scripts/data_pipeline_demo.py
 python scripts/anomaly_detection_demo.py
 python scripts/uds_demo.py
@@ -122,7 +132,7 @@ streamlit run dashboard/app.py
 | **P3** | AI异常检测：规则引擎 + 特征工程 + Isolation Forest | 22 | ✅ 完成 |
 | **P4** | Dashboard集成：Streamlit看板 + 管道自动告警 | 5 | ✅ 完成 |
 | **P5** | UDS诊断协议：ISO 14229服务 + 会话管理 + DTC | 34 | ✅ 完成 |
-| P6 | OBD-II实车对接 + 云端部署（可选扩展） | - | ⏳ 计划中 |
+| **P6** | OBD-II实车对接 + 云端部署：CANBusReader适配层 + 真实MQTT broker | 73 | ✅ 完成 |
 
 ### 测试统计
 
@@ -131,25 +141,34 @@ streamlit run dashboard/app.py
 ```bash
 # 方式一：pytest（推荐，需装 dev extra）
 python -m pytest tests -q
-# 112 passed in 32.24s                              ← 装了 scikit-learn，0 skip
+# 185 passed in 42.60s                              ← 全量依赖，0 skip
 
 # 方式二：标准库 unittest —— 零额外依赖，裸环境也能跑
 python -m unittest discover -s tests -p "test_*.py"
-# Ran 112 tests in 29.4s — OK                       ← 装了 scikit-learn
-# Ran 112 tests in 29.2s — OK (skipped=5)           ← 未装 scikit-learn
+# Ran 185 tests in 41.024s — OK                     ← 全量依赖
 
 # 带覆盖率（.coverage / htmlcov/ 已在 .gitignore 中）
 python -m pytest tests --cov=src --cov-report=term-missing
 ```
 
-**关于裸环境那 5 个 skip**：全部来自 `TestIsolationForestDetector`
-（[tests/test_anomaly_detection.py:175](tests/test_anomaly_detection.py) 的 `@unittest.skipUnless(find_spec("sklearn"))` 门控），
-原因是没装 `scikit-learn`。装上即可 112 全跑、0 skip：
+**测试数随依赖浮动**：可选依赖缺失时对应用例是 skip 而不是失败，裸环境只跑 124 个。
+每处 skip 都有 `@unittest.skipUnless(find_spec(...))` 门控：
+
+| 缺的包 | skip 数 | 门控位置 |
+|--------|---------|---------|
+| `scikit-learn` | 5 | [tests/test_anomaly_detection.py:175](tests/test_anomaly_detection.py) `TestIsolationForestDetector` |
+| `python-can` | 22 | [tests/test_can_bus_reader.py](tests/test_can_bus_reader.py) `TestCANBusReaderVirtual` / `TestCANBusReaderErrorPaths` |
+| `paho-mqtt` | 28 | [tests/test_mqtt_real_broker.py](tests/test_mqtt_real_broker.py) `TestMqttBrokerWithFakePaho` |
+| `paho-mqtt` + `amqtt` | 6 | [tests/test_mqtt_real_broker.py](tests/test_mqtt_real_broker.py) `TestMqttBrokerRealTcp` |
+
+补齐依赖：
 
 ```bash
-uv pip install --python .venv/Scripts/python.exe scikit-learn
+uv pip install --python .venv/Scripts/python.exe scikit-learn python-can paho-mqtt pyserial
+# 真 MQTT broker 的端到端用例还需要（仅测试用，运行时代码不依赖）：
+uv pip install --python .venv/Scripts/python.exe amqtt
 # 或者装完整 extra（需要 PEP 517 构建环境可用）：
-# uv pip install --python .venv/Scripts/python.exe -e ".[dev,viz,ml]"
+# uv pip install --python .venv/Scripts/python.exe -e ".[dev,viz,ml,parquet,hardware,mqtt,testbroker]"
 ```
 
 ### 依赖说明
@@ -163,8 +182,9 @@ uv pip install --python .venv/Scripts/python.exe scikit-learn
 | `ml` | scikit-learn | `ml_detector.py:24` IsolationForest |
 | `parquet` | pyarrow | `log_replayer.py:128` Parquet 回放 |
 | `viz` | streamlit, pandas | `dashboard/app.py` 看板 |
-| `hardware` | python-can | P6 实车对接预留（当前未 import） |
-| `mqtt` | paho-mqtt | 云端部署预留（当前用 InProcessBroker） |
+| `hardware` | python-can, pyserial | `can_bus_reader.py` 实车/OBD-II 对接；pyserial 是 slcan 后端的运行期依赖 |
+| `mqtt` | paho-mqtt | `mqtt_real_broker.py` 真实 MQTT broker（1.x / 2.x 双兼容） |
+| `testbroker` | amqtt | 仅测试用：进程内起真 broker，让端到端用例走真实 TCP 协议栈 |
 | `dev` | pytest, pytest-cov, ruff, mypy, pre-commit | 开发工具链 |
 
 ## 💼 简历撰写要点
@@ -176,10 +196,16 @@ uv pip install --python .venv/Scripts/python.exe scikit-learn
 - **安全访问机制**：Seed-Key算法 + 会话权限校验（防止未授权清除DTC）
 - **NRC负响应码**：正确使用 conditionsNotCorrect/serviceNotSupported/subFunctionNotSupported
 
+### P6 实车与云端对接（可替换性设计）
+- **抽象基类统一三种数据源**：`CANDataSource` 之下 `VirtualECU`(仿真) / `LogReplayer`(回放) / `CANBusReader`(实车) 可互换，主循环代码一行不改
+- **python-can 适配层**：覆盖 22 种 interface，惰性 import + 中文错误提示（缺库/接口名写错/缺 channel/设备打不开分四级报错）
+- **真实 MQTT broker**：`MqttBroker` 与 `InProcessBroker` 实现同一 `MessageBroker` ABC，paho-mqtt 1.x/2.x 双兼容，`on_connect` 里重放订阅（paho 重连后 broker 不会替你恢复）
+- **静默总线不死等**：采集时长用 `time.monotonic()` 算 deadline，`recv` 超时压到剩余时间，总线一帧不发也能按时返回
+
 ### 项目整体亮点
 - **零外部依赖设计**：InProcessBroker替代MQTT、SQLite替代TSDB，展示架构权衡能力
 - **端到端数据链路**：VirtualECU → CAN解码 → MQTT → 时序存储 → AI检测 → Dashboard
-- **112个单元测试**：覆盖解析器、管道、AI模型、UDS协议全链路
+- **185个单元测试**：覆盖解析器、管道、AI模型、UDS协议、实车适配层全链路；可选依赖缺失时 skip 而非失败，裸环境 124 个照跑
 - **车辆工程视角**：DBC/SAE J1939/GB/T 38661/ISO 14229标准驱动开发
 
 ## 📚 技术参考

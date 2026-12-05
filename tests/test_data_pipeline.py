@@ -81,6 +81,21 @@ class TestMqttPublisherSubscriber(unittest.TestCase):
 
         self.assertEqual(pub.messages_published, 1)
 
+    def test_publish_alert_is_counted_too(self):
+        """回归测试：publish_alert 曾漏掉计数，messages_published 会少算所有告警
+
+        PipelineOrchestrator 靠这个数字对外汇报发了多少条消息，少算等于把
+        「告警有没有真的发出去」这件事瞒掉了。
+        """
+        broker = InProcessBroker()
+        pub = MqttPublisher(broker, vehicle_id="test_car")
+
+        pub.publish_decoded("ENGINE_DATA_01", {}, timestamp=1700000000.0)
+        pub.publish_alert("cell_overvolt", {"MaxCellVoltage": 4.5}, severity="critical")
+
+        self.assertEqual(pub.messages_published, 2)
+        self.assertEqual(broker.stats["published"], 2)
+
     def test_subscriber_receives(self):
         broker = InProcessBroker()
         received = []
