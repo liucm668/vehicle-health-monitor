@@ -70,8 +70,18 @@ dev = [
 testbroker = [
     "amqtt>=0.12",
 ]
+# 文档生成：generate_doc.py / generate_knowledge_doc.py 顶层 import docx，
+# 用来把 knowledge_guide.md 渲染成带中文字体与代码块底色的 knowledge_guide.docx。
+# lxml 其实是 python-docx 自己声明的传递依赖（requires lxml>=3.1.0），代码里没有
+# 任何 `import lxml`，只通过 docx.oxml.ns.qn / _element.makeelement() 间接用到；
+# 这里显式列出是为了收紧下限——上游的 >=3.1.0 太松，而 docx 的 oxml 层依赖
+# lxml 的现代 API，实测通过的版本是 lxml 6.2.1。
+docs = [
+    "python-docx>=1.1",
+    "lxml>=5.0",
+]
 all = [
-    "vehicle-health-monitor[dev,viz,ml,parquet,hardware,mqtt,testbroker]",
+    "vehicle-health-monitor[dev,viz,ml,parquet,hardware,mqtt,testbroker,docs]",
 ]
 
 # src-layout: 打包 src/ 下的 5 个顶层包

@@ -168,7 +168,7 @@ uv pip install --python .venv/Scripts/python.exe scikit-learn python-can paho-mq
 # 真 MQTT broker 的端到端用例还需要（仅测试用，运行时代码不依赖）：
 uv pip install --python .venv/Scripts/python.exe amqtt
 # 或者装完整 extra（需要 PEP 517 构建环境可用）：
-# uv pip install --python .venv/Scripts/python.exe -e ".[dev,viz,ml,parquet,hardware,mqtt,testbroker]"
+# uv pip install --python .venv/Scripts/python.exe -e ".[dev,viz,ml,parquet,hardware,mqtt,testbroker,docs]"
 ```
 
 ### 依赖说明
@@ -185,6 +185,7 @@ uv pip install --python .venv/Scripts/python.exe amqtt
 | `hardware` | python-can, pyserial | `can_bus_reader.py` 实车/OBD-II 对接；pyserial 是 slcan 后端的运行期依赖 |
 | `mqtt` | paho-mqtt | `mqtt_real_broker.py` 真实 MQTT broker（1.x / 2.x 双兼容） |
 | `testbroker` | amqtt | 仅测试用：进程内起真 broker，让端到端用例走真实 TCP 协议栈 |
+| `docs` | python-docx, lxml | `generate_doc.py` / `generate_knowledge_doc.py` 生成 `knowledge_guide.docx`；lxml 是 python-docx 的传递依赖，显式列出只为收紧下限 |
 | `dev` | pytest, pytest-cov, ruff, mypy, pre-commit | 开发工具链 |
 
 ## 💼 简历撰写要点
