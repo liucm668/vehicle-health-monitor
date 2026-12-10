@@ -585,7 +585,7 @@ rpm, temp, throttle, _ = struct.unpack("<HHBB", data)
 
 ### 3.3 DBC文件格式详解
 
-DBC是Vector公司定义的CAN数据库格式，本质是一个纯文本文件。我们的`sample_powertrain.dbc`定义了3条消息、14个信号。
+DBC是Vector公司定义的CAN数据库格式，本质是一个纯文本文件。本仓库有两份样例：`sample_powertrain.dbc`（3条消息、14个信号，11位标准帧、全Intel小端，用来讲语法）和`sample_bms_gbt38661.dbc`（6条报文、26个信号，29位扩展帧、全Motorola大端，模拟真车BMS，详见3.6节）。
 
 #### BO_ 行：消息定义
 
@@ -659,6 +659,117 @@ Bit Number: 7 6 5 4 3 2 1 0  15 14 ... 9 8  23 22 ... 17 16
 
 一个从start_bit=4、length=12的信号，占据bit4~bit15，跨越byte[0]的高4位和byte[1]的低8位。**这种非字节对齐的情况，就是为什么必须用位运算而不是struct**。
 
+### 3.5 大端(Motorola)位编号规则 —— 一个真踩过的坑
+
+3.4节讲的是Intel小端（DBC里写`@1`）。但真车标准（SAE J1939 / GB/T 27930 / GB/T 38661）规定的是**Motorola大端**，DBC里写`@0`。两者的start_bit含义完全相反：
+
+| | Intel `@1` | Motorola `@0` |
+|---|---|---|
+| start_bit指的是 | **LSB**（最低位） | **MSB**（最高位） |
+| 信号延伸方向 | 向高位线性延伸 | 按字节"锯齿"下降 |
+| 在LE位编号下 | 一段**连续区间** | **不连续**，会折返 |
+
+**"锯齿"是什么意思**：同一字节内位编号递减，走到该字节的bit0之后，跳到**下一字节**的bit7。
+
+```
+Motorola信号 start_bit=3, bit_length=12，按 MSB→LSB 展开成 LE 位编号：
+
+  [3, 2, 1, 0,  15, 14, 13, 12,  11, 10, 9, 8]
+   └─ byte[0] ─┘ └─── byte[1] ──┘ └─ byte[1] ─┘
+              ↑
+        到bit0停住，跳 +15 到下一字节的bit7
+```
+
+递推公式只有一行：`pos = pos + 15 if pos % 8 == 0 else pos - 1`
+
+**关键推论**：既然多字节Motorola信号在LE编号下不连续，就**不能**用`lsb = msb - length + 1`这种线性算法。本项目原来正是这么写的，于是有个真bug：
+
+```python
+# 旧实现（错的）
+msb_le = byte_idx * 8 + bit_in_byte
+lsb = msb_le - signal.bit_length + 1      # ← start_bit=3, length=12 时算出 -8
+mask = (1 << signal.bit_length) - 1
+raw = (data_int >> lsb) & mask            # ← ValueError: negative shift count
+```
+
+`start_bit=3, bit_length=12` → `lsb = 3 - 12 + 1 = -8` → 负数移位直接崩。就算不崩（比如位长刚好不越界），读出来的也是错位的值。
+
+**为什么之前一直没发现？** 因为旧样例`sample_powertrain.dbc`的14个信号**全是`@1`（Intel）**，Motorola那条分支从来没被执行过。补上BMS DBC才把它照出来——**测试数据的覆盖面，决定了代码的真实质量**。
+
+修法改成逐位累积（`src/can_parser/can_decoder.py`的`_motorola_bit_positions()`）：
+
+```python
+raw = 0
+for bit_pos in CANDecoder._motorola_bit_positions(signal.start_bit, signal.bit_length):
+    raw = (raw << 1) | ((data_int >> bit_pos) & 1)
+```
+
+### 3.6 真车级BMS DBC样例：sample_bms_gbt38661.dbc
+
+`data/dbc_files/sample_bms_gbt38661.dbc`，6条报文、26个信号，**全部29位扩展帧、全部Motorola大端**，模拟纯电动车电池管理系统。
+
+| 报文 | ID | 主要内容 |
+|------|-----|---------|
+| `BMS_STATUS_01` | 0x18FF01F4 | SOC_Display、ChargePermission、FaultFlag_*、InsulationResistance、EstRemainingChargeTime |
+| `BMS_VOLTAGE_01` | 0x18FF02F4 | PackVoltage、PackCurrent、MaxCellVoltage、MinCellVoltage |
+| `BMS_TEMP_01` | 0x18FF03F4 | BatteryTemp、MinBatteryTemp、Max/MinTempCellNumber、TempProbeCount |
+| `BMS_CHARGE_PARAM_01` | 0x18FF05F4 | MaxAllowCellVoltage、MaxAllowChargeCurrent、MaxAllowPackVoltage、MaxAllowTemp |
+| `BMS_STOP_CHARGE_01` | 0x18FF06F4 | StopReason、StopFaultFlags |
+| `CHARGER_STATUS_01` | 0x18FF0756 | ChargerOutputVoltage、ChargerOutputCurrent、ChargeMode |
+
+**29位ID怎么拼出来的**（J1939规则）：
+
+```
+ID29 = Priority<<26 | DP<<24 | PF<<16 | PS<<8 | SA
+       └3位优先级┘  └数据页┘ └─── PGN ───┘ └源地址┘
+
+本项目取值：Priority=6, DP=0, PF=0xFF（J1939专有B格式，此时PS当组扩展用）
+           SA: BMS=0xF4, CHARGER=0x56
+```
+
+DBC文本里按Vector约定，扩展帧ID要**或上`0x80000000`**，所以`BO_`行写的是`2432762356`这种大数。解析器必须先`_strip_extended_flag()`剥掉标记位，才能拿裸ID去查表——这一点在`CM_`和`VAL_`行里**同样适用**，漏掉就查不到（旧样例写裸ID所以从没暴露，见下文坑2）。
+
+**⚠️ 必须如实说明的溯源边界**（面试最容易被追问穿的地方）：
+
+| 元素 | 真实来源 |
+|------|---------|
+| 报文名与语义（BSM/BMV/BMT/BCP/BST/CCS） | GB/T 27930-2015 |
+| 29位扩展ID / 250 kbit/s / Motorola字节序 | SAE J1939体系硬规定 |
+| 故障诊断项设置 | 对应GB/T 38661-2020要求的诊断能力 |
+| 安全阈值思路 | 参考GB 38031-2020（动力电池安全） |
+| **具体PGN取值、起始位、位长、分辨率、偏移量** | **本项目工程建模，不是任何标准的原文** |
+
+**GB/T 38661是功能与性能要求标准，它本身并不规定CAN报文布局，严格讲不存在"GB/T 38661的DBC"。** GB/T 27930全文付费，作者未能逐位核对。对外描述时应说"参照J1939规则和GB/T 27930报文语义自建了一份BMS通信矩阵"，而不是"这是国标DBC"——前者扎实，后者一问就穿。
+
+**编码时踩的两个坑**（都已写成回归测试锁死）：
+
+**坑1：`@0-`加负offset等于把符号编码了两次**
+
+```
+SG_ PackCurrent : 23|16@0- (0.05,-1600) ...   ← 错
+SG_ PackCurrent : 23|16@0+ (0.05,-1600) ...   ← 对
+```
+
+J1939表示带符号量的正规写法是**无符号raw + 负offset**：充电时raw小（物理值为负），放电时raw大（物理值为正），零电流正好落在raw=32000。
+
+如果再写`-`（二进制补码），解码器会对`raw >= 2^15`的值做符号扩展，同一个符号就被编码了两次：
+
+| raw | 期望物理值 | `@0-`实际解出 |
+|-----|-----------|--------------|
+| 32768 | +38.40 A | **-3238.40 A** |
+| 40000 | +400.00 A | **-2876.80 A** |
+| 65535 | +1676.75 A | **-1600.05 A** |
+
+也就是**放电电流一超过38.4 A，就会被读成几千安的负值**——这在真车上会直接触发误保护。更麻烦的是，最初的测试帧`1F 40 75 30 10 68 0F 3C`里PackCurrent恰好落在raw=0x7530=30000（下半区，不触发符号扩展），"测试通过"把bug掩盖了。**不覆盖边界的测试等于没测。**
+
+**坑2：`CM_ BO_`和`VAL_`里的消息ID同样带扩展帧标记位**
+
+`dbc_parser.py`原本只解析`CM_ SG_`（信号级注释），**`CM_ BO_`（消息级注释）在文件头docstring里写了却从没实现**，导致`MessageDef.comment`永远是空串；`VAL_`分支的`msg_id = int(val_match.group(1))`也没剥`0x80000000`，扩展帧报文的枚举值表根本查不到。
+
+两个都是"注释说了、代码没做"的欠账，旧样例用裸ID + 无报文注释，所以一直看不出来。补了`_RE_CM_BO`正则和`_strip_extended_flag()`调用后修好。
+
+**教训**：一份新数据的价值往往不在数据本身，而在于它把老代码里"从没被执行过的分支"全照了一遍。这也是为什么作品集项目该主动造边界数据，而不是只喂happy path。
+
 ---
 
 ## 第四章 P1 CAN解析器实战
@@ -698,6 +809,23 @@ if match:
 | `(...)` | 捕获组，提取匹配内容 | group(1)取第一个括号内容 |
 | `^` | 行首锚定 | 确保从行首开始匹配 |
 
+**扩展帧ID的标记位**：29位扩展帧在DBC文本里按Vector约定要**或上`0x80000000`**（十进制2147483648）。所以`BO_`行的第一个数字可能是`2432762356`这种大数，解析后必须先剥标记位：
+
+```python
+EXTENDED_ID_FLAG = 0x80000000
+
+@staticmethod
+def _strip_extended_flag(raw_id: int) -> tuple[int, bool]:
+    """返回 (裸ID, 是否扩展帧)"""
+    if raw_id & DBCParser.EXTENDED_ID_FLAG:
+        return raw_id & ~DBCParser.EXTENDED_ID_FLAG, True
+    return raw_id, False
+```
+
+**关键陷阱：`CM_`和`VAL_`行里的消息ID同样带这个标记位。** 早期实现只在`BO_`行剥了标记，`CM_ BO_`（消息级注释）压根没解析，`VAL_`（枚举值表）也没剥标记 → 结果`MessageDef.comment`永远是空串、扩展帧报文的枚举值查不到。因为旧样例用的是11位标准帧裸ID，这两个问题一直没暴露，换成29位扩展帧的BMS DBC才照出来。
+
+教训和3.5节那个大端bug是同一个：**一条从没被测试数据走过的分支，等于没实现。**
+
 ### 4.2 CAN解码器(can_decoder.py)
 
 **核心算法**：`_extract_signal()` —— 从原始字节中提取一个信号的值
@@ -705,31 +833,35 @@ if match:
 ```python
 @staticmethod
 def _extract_signal(data: bytes, signal: SignalDef) -> int:
+    # Step 0: 空数据或非法位长直接返回0（负移位会抛 ValueError）
+    if len(data) == 0 or signal.bit_length <= 0:
+        return 0
+
     # Step 1: 把整个数据转为小端整数
     data_int = int.from_bytes(data, byteorder="little")
-    
-    # Step 2: 根据字节序计算LSB位置
-    if signal.byte_order == "little_endian":
-        lsb = signal.start_bit   # 小端直接用
-    else:
-        # 大端需要换算（略复杂，此处省略）
-        msb_le = (msb_be // 8) * 8 + (msb_be % 8)
-        lsb = msb_le - signal.bit_length + 1
-    
-    # Step 3: 移位 + 掩码提取
     mask = (1 << signal.bit_length) - 1
-    raw = (data_int >> lsb) & mask
-    
-    # Step 4: 有符号数符号扩展
+
+    if signal.byte_order == "little_endian":
+        # Step 2a: Intel —— start_bit 就是 LSB，信号连续，一次移位+掩码搞定
+        raw = (data_int >> signal.start_bit) & mask
+    else:
+        # Step 2b: Motorola —— 位不连续，必须逐位累积（见 3.5 节）
+        raw = 0
+        for bit_pos in CANDecoder._motorola_bit_positions(
+            signal.start_bit, signal.bit_length
+        ):
+            raw = (raw << 1) | ((data_int >> bit_pos) & 1)
+
+    # Step 3: 有符号数符号扩展
     if signal.value_type == "-":
         sign_bit = 1 << (signal.bit_length - 1)
         if raw & sign_bit:
             raw -= 1 << signal.bit_length
-    
+
     return raw
 ```
 
-**图解Step 3**（以12位信号、start_bit=4为例）：
+**图解 Step 2a**（Intel，以12位信号、start_bit=4为例）：
 ```
 data_int (LE): ...xxxx BBBB AAAA xxxx    (A=bit4-7, B=bit8-11)
 
@@ -737,6 +869,10 @@ data_int (LE): ...xxxx BBBB AAAA xxxx    (A=bit4-7, B=bit8-11)
 掩码0xFFF:     ...0000 0000 BBBB AAAA    ← 只保留12位
 结果:          BBBB AAAA                  ← 12位原始值
 ```
+
+**为什么 Step 2b 不能也用一次移位**：Motorola 的位在 LE 编号下是锯齿状的（`3,2,1,0 → 15,14,13,12 → 11,10,9,8`），不是一段连续区间。旧版硬套 `lsb = msb_le - bit_length + 1`，`start_bit=3, bit_length=12` 时算出 `lsb = -8`，直接 `ValueError: negative shift count`。完整推导见 **3.5 节**。
+
+**Step 3 的符号扩展什么时候该做**：只有 `value_type == "-"`（DBC 里写 `@0-`/`@1-`）才做。像 J1939 的电流信号那种"无符号 raw + 负 offset"（`@0+` 配 `(0.1,-800)`）**不能**加 `-`，否则符号被编码两次，raw ≥ 32768 全部读成负值。这个坑的实测数据见 **3.6 节坑1**。
 
 ### 4.3 VirtualECU虚拟ECU
 
@@ -1548,7 +1684,7 @@ while response is None:
 | ~~接入真实硬件~~ | ~~买USB-CAN适配器，替换VirtualECU~~ | ⭐⭐ | ✅ P6 已完成（`CANBusReader`，22种interface） |
 | ~~真MQTT~~ | ~~部署Mosquitto，替换InProcessBroker~~ | ⭐⭐ | ✅ P6 已完成（`MqttBroker`，paho 1.x/2.x） |
 | 实车验证 | 拿真实USB-CAN适配器跑通 OBD-II 0x7DF 功能寻址，采集一段真实报文补进 `data/sample_can_logs/` | ⭐⭐ | ⏳ 缺硬件 |
-| 真实DBC | 用整车厂通信矩阵替换 1430B 的 `sample_powertrain.dbc`（当前只有 3 条报文） | ⭐ | ⏳ 缺数据 |
+| 真实DBC | 已补 `sample_bms_gbt38661.dbc`（6报文/26信号，29位扩展帧、全Motorola大端），报文语义参照 GB/T 27930，诊断项对应 GB/T 38661-2020；但 **PGN 取值、起始位、位长、分辨率仍是工程建模而非标准原文**，真车还需整车厂通信矩阵 | ⭐ | 🟡 部分完成（见 3.6 节溯源边界） |
 | 真TSDB | 接入InfluxDB/TDengine，替换SQLite | ⭐⭐⭐ | ⏳ |
 | Docker化 | 编写docker-compose.yml一键部署（broker + 管道 + dashboard） | ⭐⭐ | ⏳ |
 | 更多UDS服务 | 实现WriteDataByIdentifier(0x2E)、RoutineControl(0x31) | ⭐⭐⭐ | ⏳ |

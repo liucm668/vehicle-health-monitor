@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-299%20passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/Tests-321%20passing-brightgreen)]()
 [![Status](https://img.shields.io/badge/Status-P6%20done-blue)]()
 
 ## 📋 项目概述
@@ -24,7 +24,7 @@
 ```
 
 ### 核心能力
-- **CAN数据解析**: 手写DBC解析引擎，支持SAE J1939协议、大小端位提取、信号物理值转换
+- **CAN数据解析**: 手写DBC解析引擎，Intel(小端@1)/Motorola(大端@0)双字节序位提取、29位扩展帧、信号物理值转换；附一份 29 位扩展帧的 BMS 通信矩阵样例
 - **时序数据管道**: InProcessBroker消息队列 + SQLite WAL存储，零外部依赖的数据采集链路
 - **AI异常检测**: GB/T 38661规则引擎 + 滑动窗口特征工程 + Isolation Forest融合评分
 - **UDS诊断协议**: ISO 14229完整实现（7个核心服务），会话状态机 + DTC状态位掩码 + 安全访问
@@ -77,8 +77,10 @@ vehicle-health-monitor/
 │       └── can_transport.py # P6: CanLink抽象 + 诊断仪侧/ECU侧两个传输实现
 ├── dashboard/
 │   └── app.py               # Streamlit实时监控面板（v0.3 含AI异常分析）
-├── tests/                   # 单元测试 (299 tests)
+├── tests/                   # 单元测试 (321 tests)
 ├── data/dbc_files/          # DBC通信矩阵文件
+│   ├── sample_powertrain.dbc      # 3报文/14信号，11位标准帧，全Intel小端（讲语法用）
+│   └── sample_bms_gbt38661.dbc    # 6报文/26信号，29位扩展帧，全Motorola大端（真车BMS）
 ├── scripts/                 # 演示脚本
 │   ├── can_capture.py       # CAN采集CLI工具
 │   ├── data_pipeline_demo.py # 端到端数据管道演示
@@ -108,7 +110,7 @@ python -m venv .venv
 source .venv/bin/activate  # Linux/Mac
 # .venv\Scripts\activate   # Windows
 
-# 3. 运行全部测试 (299 tests, ~45s；可选依赖缺失时相应用例 skip)
+# 3. 运行全部测试 (321 tests, ~52s；可选依赖缺失时相应用例 skip)
 python -m unittest discover -s tests -p "test_*.py" -v
 
 # 4. 运行演示脚本
@@ -134,7 +136,7 @@ streamlit run dashboard/app.py
 
 | 阶段 | 内容 | 测试数 | 状态 |
 |------|------|--------|------|
-| **P1** | CAN数据采集：DBC解析 + 报文解码 + VirtualECU仿真 | 31 | ✅ 完成 |
+| **P1** | CAN数据采集：DBC解析 + 报文解码 + VirtualECU仿真 | 53 | ✅ 完成 |
 | **P2** | 数据平台：消息队列 + SQLite时序存储 + 查询API | 20 | ✅ 完成 |
 | **P3** | AI异常检测：规则引擎 + 特征工程 + Isolation Forest | 22 | ✅ 完成 |
 | **P4** | Dashboard集成：Streamlit看板 + 管道自动告警 | 5 | ✅ 完成 |
@@ -148,18 +150,18 @@ streamlit run dashboard/app.py
 ```bash
 # 方式一：pytest（推荐，需装 dev extra）
 python -m pytest tests -q
-# 299 passed in 45.49s                              ← 全量依赖，0 skip
+# 321 passed in 57.96s                              ← 全量依赖，0 skip
 
 # 方式二：标准库 unittest —— 零额外依赖，裸环境也能跑
 python -m unittest discover -s tests -p "test_*.py"
-# Ran 299 tests in 43.536s — OK                     ← 全量依赖
+# Ran 321 tests in 52.101s — OK                     ← 全量依赖
 
 # 带覆盖率（.coverage / htmlcov/ 已在 .gitignore 中）
 python -m pytest tests --cov=src --cov-report=term-missing
 ```
 
 **测试数随依赖浮动**：可选依赖缺失时对应用例是 skip 而不是失败。
-裸环境（只有 numpy）实测 `261 passed, 38 skipped in 31.86s`，
+裸环境（只有 numpy）实测 `283 passed, 38 skipped`，
 每处 skip 都有 `@unittest.skipUnless(find_spec(...))` 门控：
 
 | 缺的包 | skip 数 | 门控的测试类 |
@@ -202,6 +204,14 @@ uv pip install --python .venv/Scripts/python.exe amqtt
 
 ## 💼 简历撰写要点
 
+### P1 CAN解析器（一份新数据照出两个隐藏 bug）
+
+- **Motorola 大端位序重写**：旧 `_extract_signal` 对大端信号套 `lsb = msb_le - bit_length + 1`，多字节信号在 LE 编号下位不连续，`start_bit=3, bit_length=12` 直接算出 `lsb=-8` → `ValueError: negative shift count`。改为按 `pos = pos + 15 if pos % 8 == 0 else pos - 1` 逐位累积
+- **扩展帧标记位在 `CM_`/`VAL_` 行同样存在**：`MessageDef.comment` 永远空串（`CM_ BO_` 写了 docstring 却没实现）、`VAL_` 查不到表（没剥 `0x80000000`），都因旧样例是 11 位裸 ID 而从未暴露
+- **`@0-` 配负 offset = 符号编码两次**：J1939 的电流信号正规写法是「无符号 raw + 负 offset」，误写成 `@0-` 后 raw ≥ 32768 会被二次符号扩展，实测放电 38.4 A 读成 **-3238.40 A**、400 A 读成 **-2876.80 A**——真车上会直接触发误保护。而最初的测试帧恰好落在下半区，「测试通过」把 bug 盖住了
+- **补 22 个用例把 `pipeline_orchestrator.py` 覆盖率从 64% 拉到 99%**（仓库 TOTAL 88% → 90%），全链路 DBC → 解码 → Pub/Sub → SQLite → 7 条 GB/T 规则 → 告警
+- **诚实标注溯源边界**：`sample_bms_gbt38661.dbc` 的报文语义参照 GB/T 27930-2015、诊断项对应 GB/T 38661-2020、安全阈值参考 GB 38031-2020，但 **PGN 取值/起始位/位长/分辨率是工程建模而非标准原文**——GB/T 38661 本身不规定报文布局，严格讲不存在「GB/T 38661 的 DBC」
+
 ### P5 UDS诊断协议（面试高频考点）
 - **ISO 14229合规实现**：手写7个核心UDS服务，非调用python-uds/canopen库
 - **会话状态机**：Default→Extended→Programming三级会话切换 + 超时自动复位
@@ -225,7 +235,7 @@ uv pip install --python .venv/Scripts/python.exe amqtt
 ### 项目整体亮点
 - **零外部依赖设计**：InProcessBroker替代MQTT、SQLite替代TSDB，展示架构权衡能力
 - **端到端数据链路**：VirtualECU → CAN解码 → MQTT → 时序存储 → AI检测 → Dashboard
-- **299个单元测试**：覆盖解析器、管道、AI模型、UDS协议、ISO-TP、实车适配层全链路；可选依赖缺失时 skip 而非失败，裸环境 261 个照跑
+- **321个单元测试**：覆盖解析器、管道、AI模型、UDS协议、ISO-TP、实车适配层全链路；可选依赖缺失时 skip 而非失败，裸环境 283 个照跑
 - **车辆工程视角**：DBC/SAE J1939/GB/T 38661/ISO 14229/ISO 15765-2标准驱动开发
 
 ## 📚 技术参考
@@ -234,7 +244,10 @@ uv pip install --python .venv/Scripts/python.exe amqtt
 - ISO 15765-2: Diagnostic communication over CAN — Transport protocol and network layer services
 - ISO 11898-1/2: Controller Area Network (CAN) — Data Link Layer & Physical Signalling
 - SAE J1939-71: Application Layer for Heavy-Duty Vehicles
+- SAE J1939-21: Data Link Layer（29 位 ID 组成：Priority/DP/PF/PS/SA）
+- GB/T 27930-2015: 电动汽车非车载传导式充电机与电池管理系统之间的通信协议
 - GB/T 38661-2020: 电动汽车用电池管理系统技术条件
+- GB 38031-2020: 电动汽车用动力蓄电池安全要求
 - GB/T 32960: 电动汽车远程服务与管理系统技术规范
 - 《汽车电子控制技术》(机械工业出版社)
 - *Battery Management Systems* by Davide Andrea

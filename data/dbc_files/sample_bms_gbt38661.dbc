@@ -1,0 +1,144 @@
+VERSION ""
+
+
+NS_ :
+	NS_DESC_
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	CAT_DEF_
+	CAT_
+	FILTER
+	BA_DEF_DEF_
+	EV_DATA_
+	ENVVAR_DATA_
+	SGTYPE_
+	SGTYPE_VAL_
+	BA_DEF_SGTYPE_
+	BA_SGTYPE_
+	SIG_TYPE_REF_
+	VAL_TABLE_
+	SIG_GROUP_
+	SIG_VALTYPE_
+	SIGTYPE_QT_
+	BO_TX_BU_
+	BA_DEF_REL_
+	BA_REL_
+	BA_DEF_DEF_REL_
+	BU_SG_REL_
+	BU_EV_REL_
+	BU_BO_REL_
+	SG_MUL_VAL_
+
+BS_: 250000
+
+BU_: BMS CHARGER VCU
+
+
+CM_ "================================================================";
+CM_ "动力电池管理系统(BMS)报文集 —— 教学/演示用建模文件";
+CM_ "";
+CM_ "【重要】这不是任何国标的逐字实现，切勿用于实车对接。";
+CM_ "";
+CM_ "溯源说明（哪些有出处、哪些是建模）:";
+CM_ "  1. 报文名与语义 —— 取自 GB/T 27930-2015《电动汽车非车载传导式";
+CM_ "     充电机与电池管理系统之间的通信协议》定义的 BSM/BMV/BMT/BCP/BST/CCS";
+CM_ "     报文组。这些报文各自承载什么物理量是该标准明确规定的。";
+CM_ "  2. 29位扩展ID、250kbit/s、Motorola(大端)字节序 —— GB/T 27930 基于";
+CM_ "     SAE J1939，这三点是 J1939 体系的硬规定，ID 按公开公式组装:";
+CM_ "       ID29 = Priority<<26 | DP<<24 | PF<<16 | PS<<8 | SA";
+CM_ "     本文件 Priority=6, DP=0, PF=0xFF(J1939 专有B格式，PS 为组扩展";
+CM_ "     而非目的地址，正是留给厂商/项目自定义报文的合法槽位), SA: BMS=0xF4,";
+CM_ "     CHARGER=0x56。DBC 中按 Vector 约定对扩展帧 ID 或上 0x80000000。";
+CM_ "  3. 故障诊断项（单体过压/欠压/过温/过流、SOC、绝缘电阻）—— 对应";
+CM_ "     GB/T 38661-2020《电动汽车用电池管理系统技术条件》要求的诊断能力；";
+CM_ "     安全阈值思路参考 GB 38031-2020《电动汽车用动力蓄电池安全要求》。";
+CM_ "     注意 GB/T 38661 是功能与性能要求标准，它本身不规定 CAN 报文布局，";
+CM_ "     所以严格讲不存在所谓 GB/T 38661 的 DBC。";
+CM_ "  4. 【建模部分】具体的 PGN 取值、信号起始位、位长、分辨率与偏移量";
+CM_ "     是本项目的工程建模，不是标准原文。GB/T 27930 全文为付费标准，";
+CM_ "     作者未能核对逐位定义，因此这里按 J1939 通行惯例取值：";
+CM_ "       温度 8bit (1,-40) -> -40..210 degC";
+CM_ "       百分比 8bit (0.4,0) -> 0..100 %";
+CM_ "       总电压 16bit (0.05,0) -> 0..3276.75 V";
+CM_ "       电流 16bit 无符号raw+负偏移 (0.05,-1600) -> -1600..1676.75 A";
+CM_ "       单体电压 16bit (0.001,0) -> 1mV 分辨率，满足 GB/T 38661";
+CM_ "       对电压采集误差 <=0.5% 的要求（4.2V 电芯即 <=21mV）";
+CM_ "     电流类信号一律采用 J1939 通行写法：无符号 raw + 负 offset，";
+CM_ "     即 raw = (物理值 - offset) / factor，raw 始终落在 [0, 65535]。";
+CM_ "     切勿同时写成 @0-（二进制补码）——那等于把符号编码两次，raw";
+CM_ "     一旦 >= 32768 就会被解码器误做符号扩展，几百安的放电电流会被";
+CM_ "     读成几千安的负值。所以本文件三个电流信号全部是 @0+。";
+CM_ "     若拿到标准正版全文，应以原文位定义为准替换本文件。";
+CM_ "================================================================";
+
+
+BO_ 2566849012 BMS_STATUS_01: 8 BMS
+ SG_ SOC_Display : 7|8@0+ (0.4,0) [0|100] "%" VCU,CHARGER
+ SG_ ChargePermission : 9|2@0+ (1,0) [0|3] "" CHARGER
+ SG_ FaultFlag_CellOvervolt : 11|2@0+ (1,0) [0|3] "" VCU,CHARGER
+ SG_ FaultFlag_CellUndervolt : 13|2@0+ (1,0) [0|3] "" VCU,CHARGER
+ SG_ FaultFlag_OverTemp : 15|2@0+ (1,0) [0|3] "" VCU,CHARGER
+ SG_ InsulationResistance : 23|16@0+ (1,0) [0|65535] "kohm" VCU
+ SG_ EstRemainingChargeTime : 39|16@0+ (1,0) [0|65535] "min" CHARGER
+ SG_ BatteryCycleCount : 55|16@0+ (1,0) [0|65535] "" VCU
+
+BO_ 2566849268 BMS_VOLTAGE_01: 8 BMS
+ SG_ PackVoltage : 7|16@0+ (0.05,0) [0|3276.75] "V" VCU,CHARGER
+ SG_ PackCurrent : 23|16@0+ (0.05,-1600) [-1600|1676.75] "A" VCU,CHARGER
+ SG_ MaxCellVoltage : 39|16@0+ (0.001,0) [0|65.535] "V" VCU,CHARGER
+ SG_ MinCellVoltage : 55|16@0+ (0.001,0) [0|65.535] "V" VCU,CHARGER
+
+BO_ 2566849524 BMS_TEMP_01: 8 BMS
+ SG_ BatteryTemp : 7|8@0+ (1,-40) [-40|210] "degC" VCU,CHARGER
+ SG_ MinBatteryTemp : 15|8@0+ (1,-40) [-40|210] "degC" VCU
+ SG_ MaxTempCellNumber : 23|8@0+ (1,0) [0|250] "" VCU
+ SG_ MinTempCellNumber : 31|8@0+ (1,0) [0|250] "" VCU
+ SG_ TempProbeCount : 39|8@0+ (1,0) [0|250] "" VCU
+
+BO_ 2566850036 BMS_CHARGE_PARAM_01: 8 BMS
+ SG_ MaxAllowCellVoltage : 7|16@0+ (0.01,0) [0|655.35] "V" CHARGER
+ SG_ MaxAllowChargeCurrent : 23|16@0+ (0.1,-800) [-800|5753.5] "A" CHARGER
+ SG_ MaxAllowPackVoltage : 39|16@0+ (0.1,0) [0|6553.5] "V" CHARGER
+ SG_ MaxAllowTemp : 55|8@0+ (1,-40) [-40|210] "degC" CHARGER
+
+BO_ 2566850292 BMS_STOP_CHARGE_01: 8 BMS
+ SG_ StopReason : 7|8@0+ (1,0) [0|255] "" CHARGER,VCU
+ SG_ StopFaultFlags : 23|16@0+ (1,0) [0|65535] "" CHARGER,VCU
+
+BO_ 2566850390 CHARGER_STATUS_01: 8 CHARGER
+ SG_ ChargerOutputVoltage : 7|16@0+ (0.1,0) [0|6553.5] "V" BMS
+ SG_ ChargerOutputCurrent : 23|16@0+ (0.1,-800) [-800|2476.7] "A" BMS
+ SG_ ChargeMode : 39|8@0+ (1,0) [0|255] "" BMS
+
+
+CM_ BO_ 2566849012 "BSM 动力电池状态报文，周期 100ms。承载 SOC、充电允许状态与各类故障标志位";
+CM_ BO_ 2566849268 "BMV 动力电池电压报文，周期 100ms。总压/总流/单体最高与最低电压";
+CM_ BO_ 2566849524 "BMT 动力电池温度报文，周期 100ms。最高/最低温度及其所在电芯编号";
+CM_ BO_ 2566850036 "BCP 动力蓄电池充电参数报文，充电握手阶段由 BMS 下发给充电机";
+CM_ BO_ 2566850292 "BST BMS 中止充电报文，充电过程中出现故障时发送";
+CM_ BO_ 2566850390 "CCS 充电机充电状态报文，周期 100ms，由充电机发送";
+
+CM_ SG_ 2566849012 SOC_Display "显示用SOC，经卡尔曼滤波修正后的估算值。0.4%/bit 是 J1939 百分比惯例";
+CM_ SG_ 2566849012 ChargePermission "充电允许状态，充电机据此决定是否输出";
+CM_ SG_ 2566849012 FaultFlag_CellOvervolt "单体过压故障标志，对应 GB/T 38661 要求诊断的过压故障";
+CM_ SG_ 2566849012 FaultFlag_CellUndervolt "单体欠压故障标志";
+CM_ SG_ 2566849012 FaultFlag_OverTemp "过温故障标志";
+CM_ SG_ 2566849012 InsulationResistance "绝缘电阻，GB/T 38661 要求 BMS 具备绝缘监测能力";
+CM_ SG_ 2566849268 PackVoltage "动力电池包总电压，BMS 采集所有串联模组电压之和";
+CM_ SG_ 2566849268 PackCurrent "电池包电流，正值为放电、负值为充电；-1600A 偏移使零点落在 raw=32000";
+CM_ SG_ 2566849268 MaxCellVoltage "单体最高电压，异常检测规则 upper=4.2V 的输入";
+CM_ SG_ 2566849268 MinCellVoltage "单体最低电压，异常检测规则 lower=2.5V 的输入；与最高值之差过大说明电芯一致性变差";
+CM_ SG_ 2566849524 BatteryTemp "最高温度，异常检测规则 upper=55degC 的输入。8bit (1,-40) 是 J1939 温度惯例";
+CM_ SG_ 2566849524 MinBatteryTemp "最低温度，与最高温度之差过大触发温差告警";
+CM_ SG_ 2566850036 MaxAllowCellVoltage "单体最高允许充电电压，充电机不得超过";
+CM_ SG_ 2566850036 MaxAllowChargeCurrent "最大允许充电电流";
+
+VAL_ 2566849012 ChargePermission 0 "NotAllowed" 1 "Allowed" 2 "Reserved" 3 "Invalid" ;
+VAL_ 2566849012 FaultFlag_CellOvervolt 0 "Normal" 1 "Warning" 2 "Fault" 3 "Invalid" ;
+VAL_ 2566849012 FaultFlag_CellUndervolt 0 "Normal" 1 "Warning" 2 "Fault" 3 "Invalid" ;
+VAL_ 2566849012 FaultFlag_OverTemp 0 "Normal" 1 "Warning" 2 "Fault" 3 "Invalid" ;
+VAL_ 2566850292 StopReason 0 "ManualStop" 1 "CellOvervolt" 2 "PackOvercurrent" 3 "OverTemp" 4 "InsulationFault" 5 "BmsCommFault" 255 "Invalid" ;
+VAL_ 2566850390 ChargeMode 0 "Manual" 1 "Automatic" 255 "Invalid" ;
+

@@ -8,7 +8,6 @@
 """
 
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -127,12 +126,23 @@ class TestEdgeCases(unittest.TestCase):
             DBCParser("/nonexistent/path/file.dbc")
 
     def test_empty_dbc(self):
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".dbc", delete=False) as f:
-            f.write('VERSION ""\n\nNS_ :\n\nBS_:\n\nBU_:\n')
-            f.flush()
-            parser = DBCParser(f.name)
+        # 两处修正：
+        # 1) 原先用 NamedTemporaryFile(delete=False) 且从不删除，每跑一次就在
+        #    临时目录漏一个 tmpXXXXXXXX.dbc（仓库根下确实残留过一个）。
+        # 2) 不能改用 tempfile.TemporaryDirectory()：本机沙箱拒绝系统 temp 区
+        #    的 chmod，会抛 PermissionError [WinError 5]。改走仓库既有约定
+        #    data/_test_output/（已在 .gitignore 里，test_data_pipeline.py 同款）。
+        out_dir = Path(__file__).resolve().parent.parent / "data" / "_test_output"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / "empty_fixture.dbc"
+        try:
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write('VERSION ""\n\nNS_ :\n\nBS_:\n\nBU_:\n')
+            parser = DBCParser(str(path))
             self.assertEqual(parser.message_count, 0)
             self.assertEqual(parser.signal_count, 0)
+        finally:
+            path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

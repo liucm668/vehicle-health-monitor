@@ -50,12 +50,13 @@ class SignalDef:
 @dataclass
 class MessageDef:
     """CAN消息定义 (对应DBC中BO_行)"""
-    frame_id: int           # CAN arbitration ID
+    frame_id: int           # CAN arbitration ID (已剥离扩展帧标志位的裸ID)
     name: str
     dlc: int                # Data Length Code (bytes)
     transmitter: str
     signals: dict[str, SignalDef] = field(default_factory=dict)
     comment: str = ""
+    is_extended: bool = False   # True = 29位扩展帧, False = 11位标准帧
 
 
 class DBCParser:
@@ -66,7 +67,26 @@ class DBCParser:
         msg = parser.get_message(0x18FEF100)   # by ID
         sig = parser.get_signal("EngineSpeed")  # by name
         all_msgs = parser.messages
+
+    扩展帧ID约定：
+        Vector DBC 把 29 位扩展帧 ID 的最高位置 1（即 `ID | 0x80000000`）作为标记，
+        标准帧不加。而 python-can 的 `msg.arbitration_id` 给的是**不带**标记的裸ID，
+        所以本解析器在入库前就把标记位剥掉，`self.messages` 一律以裸ID为键——
+        这样从 CAN 帧拿到的 arbitration_id 可以直接查表，无需关心DBC用的是哪种写法。
     """
+
+    #: 29位扩展帧在DBC里的ID标记位
+    EXTENDED_ID_FLAG = 0x80000000
+
+    @classmethod
+    def _strip_extended_flag(cls, raw_id: int) -> tuple[int, bool]:
+        """把DBC里的ID拆成 (裸仲裁ID, 是否扩展帧)
+
+        同时兼容两种写法：带 0x80000000 标记的标准 Vector 格式，
+        以及本仓库旧样例 sample_powertrain.dbc 那种直接写裸ID的简化格式。
+        """
+        is_extended = bool(raw_id & cls.EXTENDED_ID_FLAG)
+        return raw_id & ~cls.EXTENDED_ID_FLAG, is_extended
 
     # Regex patterns for DBC sections
     _RE_BO = re.compile(
@@ -78,6 +98,11 @@ class DBCParser:
     )
     _RE_CM_SG = re.compile(
         r'^CM_\s+SG_\s+(\d+)\s+(\w+)\s+"((?:[^"\\]|\\.)*)"\s*;'
+    )
+    # 报文级注释 CM_ BO_ <id> "text";
+    # 此前只有 CM_ SG_ 分支，MessageDef.comment 因此永远是空串
+    _RE_CM_BO = re.compile(
+        r'^CM_\s+BO_\s+(\d+)\s+"((?:[^"\\]|\\.)*)"\s*;'
     )
     _RE_VAL = re.compile(
         r"^VAL_\s+(\d+)\s+(\w+)\s+((?:\d+\s+\"[^\"]*\"\s*)+)\s*;"
@@ -105,7 +130,9 @@ class DBCParser:
             # Parse BO_ (Message definition)
             bo_match = self._RE_BO.match(stripped)
             if bo_match:
-                frame_id = int(bo_match.group(1))
+                frame_id, is_extended = self._strip_extended_flag(
+                    int(bo_match.group(1))
+                )
                 name = bo_match.group(2)
                 dlc = int(bo_match.group(3))
                 transmitter = bo_match.group(4)
@@ -114,6 +141,7 @@ class DBCParser:
                     name=name,
                     dlc=dlc,
                     transmitter=transmitter,
+                    is_extended=is_extended,
                 )
                 self.messages[frame_id] = current_msg
                 continue
@@ -139,10 +167,21 @@ class DBCParser:
                 self._signal_index[signal.name] = signal
                 continue
 
+            # Parse CM_ BO_ (Message comment)
+            cm_bo_match = self._RE_CM_BO.match(stripped)
+            if cm_bo_match:
+                # CM_ 里的消息ID同样带扩展帧标记位，剥掉才查得到 messages
+                msg_id, _ = self._strip_extended_flag(int(cm_bo_match.group(1)))
+                comment = cm_bo_match.group(2).replace('\\"', '"').replace("\\n", "\n")
+                if msg_id in self.messages:
+                    self.messages[msg_id].comment = comment
+                continue
+
             # Parse CM_ SG_ (Signal comment)
             cm_match = self._RE_CM_SG.match(stripped)
             if cm_match:
-                msg_id = int(cm_match.group(1))
+                # CM_/VAL_ 里的消息ID同样可能带扩展帧标记，剥掉才能查到表
+                msg_id, _ = self._strip_extended_flag(int(cm_match.group(1)))
                 sig_name = cm_match.group(2)
                 comment = cm_match.group(3).replace('\\"', '"').replace("\\n", "\n")
                 if msg_id in self.messages and sig_name in self.messages[msg_id].signals:
@@ -152,7 +191,8 @@ class DBCParser:
             # Parse VAL_ (Value descriptions)
             val_match = self._RE_VAL.match(stripped)
             if val_match:
-                msg_id = int(val_match.group(1))
+                # 与 CM_ 同理：VAL_ 里的消息ID也带扩展帧标记位，不剥就查不到表
+                msg_id, _ = self._strip_extended_flag(int(val_match.group(1)))
                 sig_name = val_match.group(2)
                 val_pairs_str = val_match.group(3)
                 pairs = re.findall(r'(\d+)\s+"([^"]*)"', val_pairs_str)
