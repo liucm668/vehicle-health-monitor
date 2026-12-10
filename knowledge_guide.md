@@ -17,7 +17,8 @@
 - [第七章 P4 Dashboard集成](#第七章-p4-dashboard集成)
 - [第八章 P5 UDS诊断协议](#第八章-p5-uds诊断协议)
 - [第九章 P6 实车与云端对接](#第九章-p6-实车与云端对接)
-- [第十章 工程能力总结](#第十章-工程能力总结)
+- [第十章 UDS over CAN：把诊断协议搬上总线](#第十章-uds-over-can把诊断协议搬上总线iso-15765-2)
+- [第十一章 工程能力总结](#第十一章-工程能力总结)
 
 ---
 
@@ -1245,9 +1246,273 @@ def _run(self):
 
 ---
 
-## 第十章 工程能力总结
+## 第十章 UDS over CAN：把诊断协议搬上总线（ISO 15765-2）
 
-### 10.1 项目技术栈一览
+> 本章对应 `src/uds_protocol/isotp.py` + `src/uds_protocol/can_transport.py` + `scripts/uds_over_can_demo.py`，共 114 个新用例（isotp 80 + uds_over_can 34）。
+
+### 10.1 为什么 UDS 需要传输层
+
+第八章的 UDS 是**进程内直连**：`UdsClient.send()` 直接调 `self.ecu.process_request(raw)`，一来一回都在同一个 Python 进程里，字节数组直接传递。这在演示协议逻辑时很方便，但真车上不成立。
+
+真车上诊断仪和 ECU 是两块独立的硬件，中间只有一条 CAN 总线。而经典 CAN 一个帧的数据场**最多 8 字节**。UDS 报文动辄几十字节：
+
+| 报文 | 长度 | 能否塞进一个 CAN 帧 |
+|------|------|-------------------|
+| `3E 00`（TesterPresent） | 2 | ✅ 能 |
+| `22 F1 90`（读 VIN 请求） | 3 | ✅ 能 |
+| `62 F1 90 + 17字节VIN`（VIN 响应） | 20 | ❌ 不能 |
+| `59 02 FF + 4条DTC×4字节`（DTC 列表） | 19 | ❌ 不能 |
+
+所以 ISO 14229（UDS 应用层）下面必须垫一层 **ISO 15765-2（CAN 传输层，业界通称 ISO-TP / CAN-TP）**，负责把长报文切片、传输、重组。这就是本章要手写的东西。
+
+诊断地址按 OBD-II 惯例分工：
+
+```
+诊断仪 (Tester) ──── 0x7E0 ────▶ ECU
+诊断仪 (Tester) ◀─── 0x7E8 ───── ECU
+（0x7DF 是功能寻址，一条请求同时发给所有 ECU；本项目暂未实现）
+```
+
+### 10.2 四种帧型：PCI 就是第一个字节的高 4 位
+
+ISO-TP 把每个 CAN 帧的第一个字节（或前两个）叫 **PCI（Protocol Control Information）**，高 4 位是帧型：
+
+| 帧型 | 高4位 | 名字 | 作用 |
+|------|-------|------|------|
+| `0x0_` | 0 | **SF** Single Frame | 报文 ≤ 7 字节，一帧装完 |
+| `0x1_` | 1 | **FF** First Frame | 多帧报文的**第一帧**，带总长度 |
+| `0x2_` | 2 | **CF** Consecutive Frame | 多帧报文的**后续帧**，带序号 |
+| `0x3_` | 3 | **FC** Flow Control | 接收方回给发送方的**流控帧**，带块大小和间隔 |
+
+以「读 VIN」为例，21 字节的响应在线上长这样（实测 `describe_frame` 输出）：
+
+```
+诊断仪 → ECU : 04 22 00 F1 90                    SF   长度=4，载荷 22 00 F1 90
+ECU → 诊断仪 : 10 15 62 00 F1 90 4C 53           FF   总长=0x015=21，本帧带前 6 字节
+诊断仪 → ECU : 30 00 00                          FC   CTS，BS=0（一次全发），STmin=0
+ECU → 诊断仪 : 21 56 41 55 32 31 38 30           CF   SN=1，7 字节
+ECU → 诊断仪 : 22 4E 32 31 32 33 34 35           CF   SN=2，7 字节
+ECU → 诊断仪 : 23 36 00 00 00 00 00              CF   SN=3，1 字节有效 + 填充
+```
+
+**1 个 FF + 3 个 CF = 4 个数据帧**，加 1 个 FC，一共 6 帧才传完 21 字节。这就是「分段传输」的实际代价。
+
+### 10.3 那个把 CAN-FD 单帧打成流控帧的 bug
+
+写 `isotp.py` 时踩了一个非常有代表性的坑，值得单独讲。
+
+SF 的 PCI 是 `0x0L`，低 4 位存长度。经典 CAN 数据场 8 字节，减去 1 字节 PCI 只剩 7 字节容量，`L` 最大 7，4 位够用。但 **CAN-FD 数据场最大 64 字节**，单帧能装 63 字节，4 位就装不下了。
+
+我最初的实现是 `bytes([total]) + payload`，在 CAN-FD 下 `total = 63` 时：
+
+```python
+bytes([63])[0] >> 4  ==  0x3F >> 4  ==  0x3   # ← 帧型变成了 FLOW_CONTROL！
+```
+
+**一个 63 字节的单帧，被对端当成流控帧解析了。** 测试报的错也很误导人：
+
+```
+IsoTpProtocolError: 接收侧收到了流控帧(FC)；FC 属于发送流程，应交给 handle_flow_control()
+```
+
+看错误信息会以为是测试写错了——把 FC 喂给了 `feed()`。实际是**编码侧根本没生成 SF**。
+
+ISO 15765-2:2016 §8.1 给的解法是**转义形态**：载荷超过 15 字节时，首字节写 `0x00`（低 4 位为 0 表示「长度在下一字节」），第二字节存真实长度。
+
+```python
+if total <= SF_DL_ESCAPE_LIMIT:      # 0x0F
+    return self._pad(bytes([total]) + payload)          # 常规：PCI 低 4 位就是长度
+return self._pad(bytes([0x00, total]) + payload)        # 转义：首字节 0x00 + 第二字节长度
+```
+
+解码侧对应地要判断：
+
+```python
+length = frame[0] & 0x0F
+pci_len = 1
+if length == 0:                       # 转义形态
+    if len(frame) < 2:
+        raise IsoTpProtocolError("...首字节为 0x00（转义形态）但缺少第二字节的长度")
+    length = frame[1]
+    pci_len = 2
+    if length == 0:
+        raise IsoTpProtocolError("...单帧长度为 0")
+    if length <= SF_DL_ESCAPE_LIMIT:
+        raise IsoTpProtocolError(f"...用转义形态却只声明 {length} 字节，≤15 应当用 1 字节 PCI")
+```
+
+注意最后那个校验：**用转义形态却声明 ≤15 字节是违规的**，必须拒收，否则同一份报文有两种合法编码，对端实现不一致时就会出现幽灵 bug。
+
+`single_frame_capacity` 也随之改成取两种形态的较大值：
+
+```python
+one_byte_pci = min(SF_DL_ESCAPE_LIMIT, self.max_frame_len - 1)   # 经典 CAN → 7
+two_byte_pci = self.max_frame_len - 2                            # CAN-FD → 62
+if two_byte_pci > one_byte_pci and two_byte_pci > SF_DL_ESCAPE_LIMIT:
+    return two_byte_pci
+return one_byte_pci
+```
+
+所以 CAN-FD 的单帧容量是 **62 而不是 63**——那 2 字节 PCI 占掉了两格，63 字节的载荷必须走多帧。
+
+> **教训**：位布局约束比数值上限约束更容易漏。写 `bytes([total])` 时脑子里想的是「total ≤ 63 能塞进一个字节」，但协议规定的是「低 4 位是帧型，只有低 4 位能放长度」。**能塞进去 ≠ 能正确表达。**
+
+### 10.4 流控：BS 与 STmin
+
+FC 帧的三个字段：
+
+```
+30  00  00
+│   │   └── STmin：两帧之间的最小间隔
+│   └────── BS (Block Size)：一次允许发多少 CF，0 = 不限制、一口气全发
+└────────── 0x30 = FC + CTS（Continue To Send）
+```
+
+status 还有两个值：`0x31` WAIT（我还没准备好，等着）和 `0x32` OVERFLOW（你发的太大，我装不下，放弃）。
+
+**STmin 的编码是分段的**，这是标准里容易看漏的细节：
+
+| 原始值 | 含义 |
+|--------|------|
+| `0x00`–`0x7F` | 0–127 **毫秒** |
+| `0x80`–`0xF0` | 保留，实现自定义 |
+| `0xF1`–`0xF9` | 100–900 **微秒**（注意单位变了！） |
+| `0xFA`–`0xFF` | 保留 |
+
+```python
+@staticmethod
+def st_min_to_seconds(raw: int) -> float:
+    if raw <= 0x7F:
+        return raw / 1000.0
+    if 0xF1 <= raw <= 0xF9:
+        return (raw - 0xF0) * 0.0001
+    return 0.127          # 保留值，保守地当成最大的 127ms
+```
+
+`BS > 0` 时接收方要**数着 CF 帧**，收满一块就再发一个 FC。这里也有个坑：我最初写的是
+
+```python
+received_in_block = len(self._rx_buffer) // cap        # ❌
+if received_in_block % self.config.block_size == 0: ...
+```
+
+**整数除法在 FF 载荷不是 cap 整数倍时会算错**（FF 只带 6 字节，CF 带 7 字节，两者不同）。改成独立计数器才对：
+
+```python
+if self.config.block_size > 0:
+    self._rx_cf_in_block += 1
+    if self._rx_cf_in_block >= self.config.block_size:
+        self._rx_cf_in_block = 0
+        self._rx_fc_pending = self._build_flow_control(FLOW_STATUS_CTS)
+```
+
+**收到 WAIT 时怎么办？** `handle_flow_control()` 返回 `False`，调用方**不推进**发送、也**不重置 deadline**，原地继续等。这里有个工程上的权衡：如果 ECU 一直回 WAIT，诊断仪会一直等到 `p2_timeout` 才报错。对演示脚本够用，但量产诊断仪应该单独给 WAIT 计数设上限。
+
+### 10.5 分层：让协议逻辑不碰硬件
+
+`isotp.py` 有一条硬约束：**不 import python-can、不做任何 I/O、不 sleep**。它是一个纯字节状态机：
+
+```python
+feed(frame: bytes) -> bytes | None            # 喂进一帧，返回完整载荷或 None
+take_flow_control() -> bytes | None           # 取出待发的流控帧
+start_send(payload: bytes) -> bytes           # 开始发送，返回第一帧
+handle_flow_control(frame: bytes) -> bool     # 处理对端的 FC
+pending_consecutive_frames() -> list[bytes]   # 拿到当前窗口内该发的 CF
+```
+
+收发这件事交给 `CanLink` 抽象：
+
+```python
+class CanLink(ABC):
+    @abstractmethod
+    def send_frame(self, arb_id: int, data: bytes, is_extended: bool = False) -> None: ...
+    @abstractmethod
+    def recv_frame(self, timeout: float) -> tuple[int, bytes, bool] | None: ...
+    def drain(self, timeout: float = 0.0) -> None: ...
+```
+
+**为什么返回 `tuple[int, bytes, bool]` 而不是复用 `CANFrame`？** 因为 `CANFrame` 在 `can_capture` 包里，而 `uds_protocol` 不该反向依赖它——否则单独用 UDS 协议栈就得把 python-can 一起装上。一个三元组把耦合切断，代价只是调用处多写一次解包。
+
+于是同一个协议栈有了两种链路实现：
+
+| 实现 | 用途 | 需要硬件吗 |
+|------|------|-----------|
+| `CanBusReaderLink` | 包住 `CANBusReader`，走真实 CAN | 要 |
+| `QueueLink`（测试里的替身） | 两个 `queue.Queue` 背靠背 | 不要 |
+
+**80 个 isotp 用例 + 29 个 in-process 传输用例，全部裸环境可跑**，靠的就是这个分层。
+
+#### UdsTransport：结构化类型让 UdsClient 零改动
+
+`UdsClient` 原本写死了 `def __init__(self, ecu: EcuSimulator)`。要换成走 CAN，最笨的办法是加一堆 `if`。这里用了 `typing.Protocol`：
+
+```python
+@runtime_checkable
+class UdsTransport(Protocol):
+    def process_request(self, raw: bytes) -> bytes: ...
+```
+
+只要一个对象有 `process_request(raw: bytes) -> bytes` 这个方法，它就**是**一个 `UdsTransport`——不需要继承、不需要注册。`EcuSimulator` 本来就有这个方法（`ecu_simulator.py:75`，docstring 还写着「对应真实ECU中CAN TP接收后的处理流程」，说明原作者早留了口子），`UdsCanTransport` 也实现同样签名，于是：
+
+```python
+client = UdsClient(EcuSimulator())                          # 进程内直连，教学用
+client = UdsClient(UdsCanTransport(CanBusReaderLink(reader)))  # 走真实 CAN
+```
+
+**`UdsClient` 里除了构造签名，一行业务代码都没改。** 这就是结构化类型（duck typing 的静态版本）的价值：接口由「行为」定义，不由「血缘」定义。
+
+为了不破坏既有示例，构造里同时留了 `self.ecu = transport` 这个别名。
+
+#### 两侧的角色差别
+
+| | 诊断仪侧 `UdsCanTransport` | ECU 侧 `UdsEcuCanNode` |
+|---|---|---|
+| 谁先发 | **主动**发请求 | **被动**收请求 |
+| config | `tx_id=0x7E0, rx_id=0x7E8` | 传诊断仪的配置，内部 `.swapped()` 自动对调 |
+| 主要方法 | `process_request(raw) -> bytes` | `handle_one(timeout) -> bool` / `serve(duration, stop_event) -> int` |
+| 超时含义 | P2 超时（等响应） | N_Cr 超时（等下一帧） |
+
+`UdsCanTransport.process_request()` 的骨架：
+
+```python
+self.tp.reset()
+self._last_trace = []
+self.link.drain(timeout=0.0)              # ← 清掉上一轮超时残留的帧
+first = self.tp.start_send(raw)
+self._send(first, "SF/FF")
+deadline = time.monotonic() + self.p2_timeout
+while response is None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise IsoTpTimeoutError(...)
+    response = self._pump(min(remaining, 0.05))
+```
+
+`_pump()` 里有两个必须做的过滤，都是踩过才知道：
+
+1. **按 `rx_id` 过滤**：`if arb_id != self.config.rx_id or is_extended != self.config.is_extended: return None`。真实总线上有几十个 ECU 在说话，不过滤会把别人的报文当成自己的响应。
+2. **丢弃不期而至的 FC**：`if self.tp.send_complete: return None`。当 `receive_own_messages=True` 时，自己发出的 FC 会被回灌到 RX，如果不丢掉，状态机会把自己的流控帧当成对端的响应。
+
+### 10.6 踩坑记录
+
+| 坑 | 症状 | 根因 / 修法 |
+|----|------|------------|
+| **ECU 节点被一个畸形帧打死** | 灌入 `b"\x00"*8` 后，后续所有请求超时 | `_feed_single` 抛 `IsoTpProtocolError`，而 `handle_one` 只把 `process_request` 包在 try 里、**没包 `_receive`**，异常穿透到服务线程 → while 循环终止 → 线程静默死亡。修法：`_receive` 也包进 `except IsoTpError`，计数 + `tp.reset()` + `return False`，节点继续服务下一条 |
+| **CAN-FD 单帧被当成流控帧** | `IsoTpProtocolError: 接收侧收到了流控帧(FC)` | `bytes([63])[0] >> 4 == 0x3`。改用 ISO 15765-2:2016 §8.1 的 2 字节 PCI 转义形态，单帧容量随之从 63 修正为 62 |
+| **演示脚本打印了上一步的报文** | 第 6 步失败时，「线上报文」区显示的却是第 5 步的 DTC 列表 | `transport.last_trace` 是「最近一次事务」的残留。请求根本没发出去时不该打印它。修法：用 `stats["requests"]` 的前后差判断是否真的上过线 |
+| **`RESET_TYPE.HARD` 不存在** | `AttributeError: type object 'RESET_TYPE' has no attribute 'HARD'` | 真实成员名是 `HARD_RESET`。既有代码（`tests/test_uds_protocol.py:186`、`scripts/uds_demo.py:71`）本来就用对了，只有新写的 demo 记错 |
+| **`VirtualBus was not properly shut down`** | 退出时冒一条 python-can 告警 | ECU 侧的 `CANBusReader` 从没 close。修法：`finally` 里按「stop_event → join 线程 → close ECU reader → close 诊断仪 reader」的顺序关，反过来会让 serve 循环在已关闭的 bus 上 recv |
+| **BS 计数用整数除法** | 特定载荷长度下流控帧数量不对 | FF 带 6 字节、CF 带 7 字节，`len(buffer) // cap` 会算错块边界。改用独立计数器 `_rx_cf_in_block` |
+| **陈旧 FC 被当成对端流控** | 状态机错乱 | `receive_own_messages=True` 时自家 FC 会回灌。`_pump()` 里先判 `tp.send_complete` 再决定处理还是丢弃 |
+| **会话前置条件忘了** | `clear_all_dtcs()` 返回 False | `ClearDiagnosticInformation(0x14)` 要求 Extended 会话（`services.py:240`），默认会话下必回 NRC `0x22` CONDITIONS_NOT_CORRECT。测试改成先断言被拒、再切会话、再断言成功——顺带把「会话前置条件」也覆盖了 |
+
+> **协议实现里最贵的 bug，往往不是算错的那个，而是没算的那种情况。** ECU 节点被畸形帧打死，测试写出来之前我完全没想过——因为「正常流程」里对端不会发畸形帧。但真实总线上会：噪声、别的诊断仪、恶意注入。
+
+---
+
+## 第十一章 工程能力总结
+
+### 11.1 项目技术栈一览
 
 | 层级 | 技术 | 简历关键词 |
 |------|------|-----------|
@@ -1256,11 +1521,11 @@ def _run(self):
 | 数据传输 | InProcess Pub/Sub + **MqttBroker(paho-mqtt)** | MQTT, 消息中间件, 云端部署 |
 | 时序存储 | SQLite WAL + Parquet | TSDB, 批量写入优化 |
 | 异常检测 | 规则引擎 + IsolationForest | ISO 26262, GB/T 38661 |
-| 诊断协议 | UDS ISO 14229全栈实现 | OBD-II, DTC管理 |
+| 诊断协议 | UDS ISO 14229全栈实现 + **ISO 15765-2 (ISO-TP) 传输层** | OBD-II, DTC管理, UDS over CAN |
 | 可视化 | Streamlit Dashboard | 实时监控, 数据看板 |
-| 测试 | unittest 185个用例（裸环境124 + 依赖门控61） | TDD, 覆盖率, 测试替身 |
+| 测试 | unittest 299个用例（裸环境261 + 依赖门控38） | TDD, 覆盖率, 测试替身 |
 
-### 10.2 面试话术要点
+### 11.2 面试话术要点
 
 1. **不要说"我用了Python"** → 说"基于SAE J1939标准实现了CAN报文解析链路"
 2. **不要说"做了异常检测"** → 说"设计了规则+ML融合的BMS异常评分体系，符合GB/T 38661"
@@ -1269,11 +1534,14 @@ def _run(self):
    换硬件不改主循环；适配层做了四级错误提示和 monotonic 采集时限"
 5. **不要说"用了MQTT"** → 说"`InProcessBroker` 与 `MqttBroker` 实现同一 ABC，
    处理了 paho 1.x/2.x 回调签名差异和重连后订阅丢失，失败语义对齐到 dropped 计数"
-6. **强调踩坑经历**：大小端位提取bug、12位非对齐信号、`bytearray` 缓冲区复用、
+6. **不要说"实现了ISO-TP"** → 说"手写了 ISO 15765-2 的分段重组状态机：处理了 CAN-FD 单帧的
+   2 字节 PCI 转义、块大小与 STmin 流控、连续帧序号 15→0 回绕；再用 `UdsTransport` Protocol
+   把进程内直连和 CAN 传输层做成可互换，`UdsClient` 和 7 个 UDS 服务一行没改"
+7. **强调踩坑经历**：大小端位提取bug、12位非对齐信号、`bytearray` 缓冲区复用、
    静默总线上 `--duration` 死等、amqtt 与 paho 同线程事件循环互锁、
-   Windows 控制台 GBK 打印 emoji 崩溃——这些证明你真的动手做过
+   Windows 控制台 GBK 打印 emoji 崩溃、ECU 服务线程被一帧畸形数据打死——这些证明你真的动手做过
 
-### 10.3 后续提升方向
+### 11.3 后续提升方向
 
 | 方向 | 具体行动 | 难度 | 状态 |
 |------|---------|------|------|
@@ -1284,9 +1552,10 @@ def _run(self):
 | 真TSDB | 接入InfluxDB/TDengine，替换SQLite | ⭐⭐⭐ | ⏳ |
 | Docker化 | 编写docker-compose.yml一键部署（broker + 管道 + dashboard） | ⭐⭐ | ⏳ |
 | 更多UDS服务 | 实现WriteDataByIdentifier(0x2E)、RoutineControl(0x31) | ⭐⭐⭐ | ⏳ |
-| UDS over CAN | 把 `uds_client` 挂到 `CANBusReader` 上，走 ISO-TP 分段传输（当前是进程内直连） | ⭐⭐⭐ | ⏳ |
+| ~~UDS over CAN~~ | ~~把 `uds_client` 挂到 `CANBusReader` 上，走 ISO-TP 分段传输~~ | ⭐⭐⭐ | ✅ 已完成（`isotp.py` + `can_transport.py` + 114 个用例，见第十章） |
+| CAN-FD | ISO-TP 已支持 64 字节 DLC 与单帧 PCI 转义，但 `CANBusReader` 还只发经典帧 | ⭐⭐ | ⏳ 缺硬件 |
 
 ---
 
-> 📝 **文档版本**: v1.1 | **最后更新**: 2026-12-05
+> 📝 **文档版本**: v1.2 | **最后更新**: 2026-12-10
 > **配套仓库**: https://github.com/liucm668/vehicle-health-monitor

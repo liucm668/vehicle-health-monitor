@@ -198,6 +198,54 @@ class CANBusReader(CANDataSource):
             except Exception as exc:  # 关闭失败不该掩盖主流程，但要留下痕迹便于排查
                 self._last_error = f"shutdown failed: {type(exc).__name__}: {exc}"
 
+    def recv(self, timeout: float | None = None) -> CANFrame | None:
+        """从总线读取**单帧**，超时返回 None
+
+        stream() 面向「持续采集一批帧」，而 UDS / ISO-TP 这类请求-应答协议
+        需要「精确等一帧」的语义（见 uds_protocol/can_transport.py）。两者共用
+        这一处底层收帧逻辑，避免错误帧过滤与错误计数各写一份而走样。
+
+        Args:
+            timeout: 本次等待秒数；None 表示沿用实例的 recv_timeout
+
+        Returns:
+            收到的 CANFrame；超时、或该帧被 ignore_error_frames 过滤掉时返回 None
+
+        Raises:
+            RuntimeError: 接口打不开，或连续 recv 异常达到 max_consecutive_errors
+        """
+        if self._bus is None:
+            self.open()
+
+        bus = self._bus
+        can = self._can
+        if bus is None or can is None:
+            raise RuntimeError("CAN接口打开失败，无法读取")
+
+        try:
+            msg = bus.recv(timeout=self.recv_timeout if timeout is None else timeout)
+        except can.CanError as exc:
+            self._errors += 1
+            self._consecutive_errors += 1
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            if self._consecutive_errors >= self.max_consecutive_errors:
+                raise RuntimeError(
+                    f"CAN总线连续 {self._consecutive_errors} 次读取失败，已停止采集。"
+                    f"最后一次错误：{self._last_error}"
+                ) from exc
+            return None
+
+        if msg is None:
+            return None  # recv 超时，属于正常等待，不是错误
+
+        self._consecutive_errors = 0
+
+        if self.ignore_error_frames and msg.is_error_frame:
+            return None
+
+        self._frames_read += 1
+        return self._to_frame(msg)
+
     def stream(self) -> Iterator[CANFrame]:
         """从总线实时读取CAN帧
 
@@ -214,12 +262,10 @@ class CANBusReader(CANDataSource):
         if self._bus is None:
             self.open()
 
-        can = self._can
-        bus = self._bus
         # 用 monotonic 算截止时间：墙钟会被 NTP 校时拨动，不能用来计时
         deadline = None if self.duration is None else time.monotonic() + self.duration
 
-        while self._running and bus is not None:
+        while self._running and self._bus is not None:
             if deadline is None:
                 timeout = self.recv_timeout
             else:
@@ -229,29 +275,10 @@ class CANBusReader(CANDataSource):
                 # 别让 recv 睡过头：把本次超时压到剩余时间，静默总线也能按时返回
                 timeout = min(self.recv_timeout, remaining)
 
-            try:
-                msg = bus.recv(timeout=timeout)
-            except can.CanError as exc:
-                self._errors += 1
-                self._consecutive_errors += 1
-                self._last_error = f"{type(exc).__name__}: {exc}"
-                if self._consecutive_errors >= self.max_consecutive_errors:
-                    raise RuntimeError(
-                        f"CAN总线连续 {self._consecutive_errors} 次读取失败，已停止采集。"
-                        f"最后一次错误：{self._last_error}"
-                    ) from exc
-                continue
-
-            if msg is None:
-                continue  # recv 超时，属于正常等待，不是错误
-
-            self._consecutive_errors = 0
-
-            if self.ignore_error_frames and msg.is_error_frame:
-                continue
-
-            self._frames_read += 1
-            yield self._to_frame(msg)
+            frame = self.recv(timeout)
+            if frame is None:
+                continue  # 超时或被过滤，继续等下一帧
+            yield frame
 
     # ------------------------------------------------------------------
     # 实车对接辅助

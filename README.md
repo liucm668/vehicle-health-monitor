@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-185%20passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/Tests-299%20passing-brightgreen)]()
 [![Status](https://img.shields.io/badge/Status-P6%20done-blue)]()
 
 ## 📋 项目概述
@@ -28,6 +28,7 @@
 - **时序数据管道**: InProcessBroker消息队列 + SQLite WAL存储，零外部依赖的数据采集链路
 - **AI异常检测**: GB/T 38661规则引擎 + 滑动窗口特征工程 + Isolation Forest融合评分
 - **UDS诊断协议**: ISO 14229完整实现（7个核心服务），会话状态机 + DTC状态位掩码 + 安全访问
+- **UDS over CAN**: ISO 15765-2 (ISO-TP) 分段传输层，SF/FF/CF/FC 四种帧型 + 块大小/STmin 流控，诊断仪侧与 ECU 侧各一个状态机，`UdsClient` 靠结构化类型换传输层而一行不改
 - **可视化看板**: Streamlit实时监控面板，信号波形 + 异常趋势 + 告警分析一体化展示
 - **实车/云端对接**: `CANBusReader`(python-can 适配层，22 种接口) 与 `MqttBroker`(真实 MQTT broker)，与 `VirtualECU`/`InProcessBroker` 实现同一套抽象基类，换实现类即可从单机仿真切到实车+云端，上层代码零改动
 
@@ -64,23 +65,26 @@ vehicle-health-monitor/
 │   │   ├── feature_engine.py # O(1)滑动窗口特征工程（8维特征）
 │   │   ├── ml_detector.py   # Isolation Forest无监督检测
 │   │   └── anomaly_scorer.py # 规则+ML融合评分（WARNING/CRITICAL分级）
-│   └── uds_protocol/        # P5: UDS诊断协议 (ISO 14229)
+│   └── uds_protocol/        # P5: UDS诊断协议 (ISO 14229) + P6: UDS over CAN
 │       ├── constants.py     # SID/NRC/Session/DTC枚举定义
 │       ├── message.py       # UDS消息序列化/反序列化
 │       ├── session_manager.py # 会话状态机（Default/Extended/Programming）
 │       ├── dtc_store.py     # DTC存储 + 状态位掩码过滤
 │       ├── services.py      # 7个UDS服务处理器
 │       ├── ecu_simulator.py # ECU仿真器（无需真实硬件）
-│       └── uds_client.py    # 高层诊断API
+│       ├── uds_client.py    # 高层诊断API（UdsTransport Protocol，传输层可替换）
+│       ├── isotp.py         # P6: ISO 15765-2 分段/重组状态机（纯字节逻辑，零I/O）
+│       └── can_transport.py # P6: CanLink抽象 + 诊断仪侧/ECU侧两个传输实现
 ├── dashboard/
 │   └── app.py               # Streamlit实时监控面板（v0.3 含AI异常分析）
-├── tests/                   # 单元测试 (185 tests)
+├── tests/                   # 单元测试 (299 tests)
 ├── data/dbc_files/          # DBC通信矩阵文件
 ├── scripts/                 # 演示脚本
 │   ├── can_capture.py       # CAN采集CLI工具
 │   ├── data_pipeline_demo.py # 端到端数据管道演示
 │   ├── anomaly_detection_demo.py # AI异常检测演示
-│   └── uds_demo.py          # UDS诊断流程演示
+│   ├── uds_demo.py          # UDS诊断流程演示（进程内直连）
+│   └── uds_over_can_demo.py # P6: UDS over CAN演示（打印线上每一帧的分段过程）
 └── pyproject.toml           # Python项目配置
 ```
 
@@ -104,7 +108,7 @@ python -m venv .venv
 source .venv/bin/activate  # Linux/Mac
 # .venv\Scripts\activate   # Windows
 
-# 3. 运行全部测试 (185 tests, ~41s；可选依赖缺失时相应用例 skip)
+# 3. 运行全部测试 (299 tests, ~45s；可选依赖缺失时相应用例 skip)
 python -m unittest discover -s tests -p "test_*.py" -v
 
 # 4. 运行演示脚本
@@ -118,6 +122,9 @@ python scripts/can_capture.py --source virtual --scenario mixed --duration 5
 python scripts/data_pipeline_demo.py
 python scripts/anomaly_detection_demo.py
 python scripts/uds_demo.py
+#    UDS over CAN：在 python-can 的虚拟总线上自起 ECU 侧节点，逐帧打印 ISO-TP 分段过程
+#    （需 pip install python-can pyserial；接实车则加 --no-loopback --interface slcan --channel COM3）
+python scripts/uds_over_can_demo.py
 
 # 5. 启动Streamlit看板 (需要 pip install streamlit pandas)
 streamlit run dashboard/app.py
@@ -132,7 +139,7 @@ streamlit run dashboard/app.py
 | **P3** | AI异常检测：规则引擎 + 特征工程 + Isolation Forest | 22 | ✅ 完成 |
 | **P4** | Dashboard集成：Streamlit看板 + 管道自动告警 | 5 | ✅ 完成 |
 | **P5** | UDS诊断协议：ISO 14229服务 + 会话管理 + DTC | 34 | ✅ 完成 |
-| **P6** | OBD-II实车对接 + 云端部署：CANBusReader适配层 + 真实MQTT broker | 73 | ✅ 完成 |
+| **P6** | OBD-II实车对接 + 云端部署：CANBusReader适配层 + 真实MQTT broker + UDS over CAN(ISO-TP) | 187 | ✅ 完成 |
 
 ### 测试统计
 
@@ -141,25 +148,30 @@ streamlit run dashboard/app.py
 ```bash
 # 方式一：pytest（推荐，需装 dev extra）
 python -m pytest tests -q
-# 185 passed in 42.60s                              ← 全量依赖，0 skip
+# 299 passed in 45.49s                              ← 全量依赖，0 skip
 
 # 方式二：标准库 unittest —— 零额外依赖，裸环境也能跑
 python -m unittest discover -s tests -p "test_*.py"
-# Ran 185 tests in 41.024s — OK                     ← 全量依赖
+# Ran 299 tests in 43.536s — OK                     ← 全量依赖
 
 # 带覆盖率（.coverage / htmlcov/ 已在 .gitignore 中）
 python -m pytest tests --cov=src --cov-report=term-missing
 ```
 
-**测试数随依赖浮动**：可选依赖缺失时对应用例是 skip 而不是失败，裸环境只跑 124 个。
+**测试数随依赖浮动**：可选依赖缺失时对应用例是 skip 而不是失败。
+裸环境（只有 numpy）实测 `261 passed, 38 skipped in 31.86s`，
 每处 skip 都有 `@unittest.skipUnless(find_spec(...))` 门控：
 
-| 缺的包 | skip 数 | 门控位置 |
-|--------|---------|---------|
-| `scikit-learn` | 5 | [tests/test_anomaly_detection.py:175](tests/test_anomaly_detection.py) `TestIsolationForestDetector` |
-| `python-can` | 22 | [tests/test_can_bus_reader.py](tests/test_can_bus_reader.py) `TestCANBusReaderVirtual` / `TestCANBusReaderErrorPaths` |
-| `paho-mqtt` | 28 | [tests/test_mqtt_real_broker.py](tests/test_mqtt_real_broker.py) `TestMqttBrokerWithFakePaho` |
-| `paho-mqtt` + `amqtt` | 6 | [tests/test_mqtt_real_broker.py](tests/test_mqtt_real_broker.py) `TestMqttBrokerRealTcp` |
+| 缺的包 | skip 数 | 门控的测试类 |
+|--------|---------|-------------|
+| `scikit-learn` | 5 | [tests/test_anomaly_detection.py:178](tests/test_anomaly_detection.py) `TestIsolationForestDetector` |
+| `python-can` | 27 | [tests/test_can_bus_reader.py](tests/test_can_bus_reader.py) `TestCANBusReaderVirtual`(15) / `TestCANBusReaderErrorPaths`(7)；[tests/test_uds_over_can.py:552](tests/test_uds_over_can.py) `TestUdsOverVirtualCan`(5) |
+| `paho-mqtt` + `amqtt` | 6 | [tests/test_mqtt_real_broker.py:627](tests/test_mqtt_real_broker.py) `TestMqttBrokerRealTcp`（真 TCP 端到端） |
+
+反过来说，**没装 `paho-mqtt` 也能测 MQTT broker**：`TestMqttBrokerWithFakePaho`(28) 往
+`sys.modules` 里注入一个假的 `paho.mqtt.client` 模块，靠测试替身驱动 paho 的回调，
+所以它不需要真 paho，也不门控。这是 ISO-TP 那 80 个用例（`test_isotp.py`）能全裸跑的同一套思路：
+**协议逻辑与 I/O 分层，分层之后纯逻辑那层就不需要任何硬件或第三方库。**
 
 补齐依赖：
 
@@ -203,15 +215,23 @@ uv pip install --python .venv/Scripts/python.exe amqtt
 - **真实 MQTT broker**：`MqttBroker` 与 `InProcessBroker` 实现同一 `MessageBroker` ABC，paho-mqtt 1.x/2.x 双兼容，`on_connect` 里重放订阅（paho 重连后 broker 不会替你恢复）
 - **静默总线不死等**：采集时长用 `time.monotonic()` 算 deadline，`recv` 超时压到剩余时间，总线一帧不发也能按时返回
 
+### P6 UDS over CAN（ISO 15765-2 传输层）
+- **手写 ISO-TP 分段/重组**：SF/FF/CF/FC 四种帧型全实现，块大小(BS)分块、STmin 节流（含 0xF1-0xF9 的微秒段）、连续帧序号 15→0 回绕、CAN-FD 64 字节与「载荷 >15 字节必须用 2 字节 PCI 转义」的单帧形态
+- **协议与 I/O 彻底分层**：`isotp.py` 是纯字节状态机，不 import python-can、不 sleep、不做任何 I/O，80 个用例裸环境全跑；收发交给 `CanLink` ABC，实车用 `CanBusReaderLink`、测试用 `QueueLink`
+- **`UdsClient` 靠结构化类型换传输层**：`UdsTransport` 是个只要求 `process_request(raw: bytes) -> bytes` 的 `Protocol`，`EcuSimulator`(进程内直连) 与 `UdsCanTransport`(走 CAN) 都天然满足，客户端高层 API 一行未改
+- **ECU 节点扛得住畸形帧**：总线上出现长度自相矛盾/序号跳变的帧是常态，`handle_one` 把协议错误吃下来、复位状态机、继续服务下一条，绝不让服务线程退出——这个 bug 是测试逼出来的，不是想出来的
+- **诊断仪侧按 rx_id 过滤 + 丢弃陈旧 FC**：`receive_own_messages=True` 时自己发的流控帧会回灌，不先按 ID 过滤就会把自家 FC 当成对端的；`send_complete` 之后收到的 FC 一律丢弃
+
 ### 项目整体亮点
 - **零外部依赖设计**：InProcessBroker替代MQTT、SQLite替代TSDB，展示架构权衡能力
 - **端到端数据链路**：VirtualECU → CAN解码 → MQTT → 时序存储 → AI检测 → Dashboard
-- **185个单元测试**：覆盖解析器、管道、AI模型、UDS协议、实车适配层全链路；可选依赖缺失时 skip 而非失败，裸环境 124 个照跑
-- **车辆工程视角**：DBC/SAE J1939/GB/T 38661/ISO 14229标准驱动开发
+- **299个单元测试**：覆盖解析器、管道、AI模型、UDS协议、ISO-TP、实车适配层全链路；可选依赖缺失时 skip 而非失败，裸环境 261 个照跑
+- **车辆工程视角**：DBC/SAE J1939/GB/T 38661/ISO 14229/ISO 15765-2标准驱动开发
 
 ## 📚 技术参考
 
 - ISO 14229-1: Unified Diagnostic Services (UDS) — Application Layer
+- ISO 15765-2: Diagnostic communication over CAN — Transport protocol and network layer services
 - ISO 11898-1/2: Controller Area Network (CAN) — Data Link Layer & Physical Signalling
 - SAE J1939-71: Application Layer for Heavy-Duty Vehicles
 - GB/T 38661-2020: 电动汽车用电池管理系统技术条件

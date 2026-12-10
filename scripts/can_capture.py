@@ -122,9 +122,12 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument(
         "--realtime",
-        action="store_true",
+        # BooleanOptionalAction 自动生成 --realtime / --no-realtime 一对开关。
+        # 原来写的是 action="store_true" + default=True，store_true 只会把值设成 True，
+        # 叠上默认值 True 就等于这个参数永远为真、命令行根本关不掉。
+        action=argparse.BooleanOptionalAction,
         default=True,
-        help="回放时按原始时间间隔 (default: True)",
+        help="回放时按原始时间间隔；--no-realtime 则尽快回放不等间隔 (default: True)",
     )
     parser.add_argument(
         "--speed",

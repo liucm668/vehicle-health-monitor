@@ -2,8 +2,18 @@
 
 封装常用UDS操作为高层API，隐藏底层字节拼接细节。
 
+传输层是可替换的：UdsClient 只认 `process_request(raw: bytes) -> bytes` 这一个契约，
+所以既能进程内直连 EcuSimulator（教学/单测，零依赖），也能挂到真实 CAN 总线上
+（传 UdsCanTransport，走 ISO-TP 分段）。上层这 167 行代码一行都不用改。
+
 用法:
-    client = UdsClient(ecu_simulator)
+    # 进程内直连
+    client = UdsClient(EcuSimulator())
+
+    # 真实总线
+    link = CanBusReaderLink(CANBusReader(interface="slcan", channel="COM3"))
+    client = UdsClient(UdsCanTransport(link))
+
     client.switch_session(SESSION_TYPE.EXTENDED)
     dtcs = client.read_dtcs_by_status(0xFF)
     client.clear_all_dtcs()
@@ -12,29 +22,48 @@
 from __future__ import annotations
 
 import struct
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from .constants import DTC_SUBFUNCTION, SECURITY_LEVEL, SID
-from .ecu_simulator import EcuSimulator
 from .message import NegativeResponse, UdsRequest, UdsResponse, parse_response
+
+
+@runtime_checkable
+class UdsTransport(Protocol):
+    """UDS 传输层的最小契约：字节进，字节出。
+
+    EcuSimulator.process_request 与 UdsCanTransport.process_request 都是这个形状，
+    所以两者可以互换塞给 UdsClient。用 Protocol（结构化类型）而不是继承，
+    是为了让 uds_client 不必 import can_transport —— 否则单测里想直连 ECU
+    也会被迫把 python-can 拉进依赖图。
+    """
+
+    def process_request(self, raw: bytes) -> bytes:
+        """发送一帧原始 UDS 请求字节，返回原始响应字节"""
+        ...
 
 
 class UdsClient:
     """UDS诊断客户端
 
     Args:
-        ecu: ECU模拟器实例（实际项目中替换为CAN/DoIP传输层）
+        transport: 任何实现 `process_request(raw: bytes) -> bytes` 的对象。
+            教学与单测传 `EcuSimulator`（进程内直连）；
+            实车/实总线传 `UdsCanTransport`（经 ISO-TP 分段收发）。
     """
 
-    def __init__(self, ecu: EcuSimulator):
-        self.ecu = ecu
+    def __init__(self, transport: UdsTransport):
+        self.transport = transport
+        # 保留旧属性名：scripts/uds_demo.py 与教学文档里的示例都写 client.ecu，
+        # 而且 "把请求交给 ECU" 这个语义本身也没错，只是 ECU 现在可能在总线另一端
+        self.ecu = transport
         self._last_request: UdsRequest | None = None
         self._last_response: UdsResponse | NegativeResponse | None = None
 
     def send(self, request: UdsRequest) -> UdsResponse | NegativeResponse:
         """发送UDS请求并返回响应"""
         self._last_request = request
-        raw_resp = self.ecu.process_request(request.to_bytes())
+        raw_resp = self.transport.process_request(request.to_bytes())
         response = parse_response(raw_resp)
         self._last_response = response
         return response
