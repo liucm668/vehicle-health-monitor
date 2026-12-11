@@ -234,6 +234,36 @@ class MqttPublisher:
         # 而 PipelineOrchestrator 正是靠它对外汇报发出去多少条消息
         self._msg_count += 1
 
+    def publish_soh(
+        self,
+        soh: float,
+        grade: str,
+        components: dict,
+        reasons: list,
+        timestamp: float | None = None,
+    ) -> None:
+        """发布电池健康度快照 (v1.1-③)
+
+        SOH 是慢变量：按评估周期（min_interval_sec）发布一条而非逐帧。
+        下游（看板/云端）订阅 {prefix}/soh 即可拿到健康度趋势。
+        """
+        ts = timestamp if timestamp is not None else time.time()
+        payload = {
+            "timestamp": ts,
+            "vehicle_id": self.vehicle_id,
+            "soh": soh,
+            "grade": grade,
+            "components": components,
+            "reasons": reasons,
+        }
+        msg = MqttMessage(
+            topic=f"{self.topic_prefix}/soh",
+            payload=payload,
+            timestamp=ts,
+        )
+        self.broker.publish(msg)
+        self._msg_count += 1
+
     @property
     def messages_published(self) -> int:
         return self._msg_count

@@ -29,6 +29,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from anomaly_detection.anomaly_scorer import AnomalyScorer
     from anomaly_detection.feature_engine import SlidingWindowFeatureEngine
     from anomaly_detection.rule_engine import RuleEngine
+    from anomaly_detection.soh_estimator import SohBaseline, SohEstimator, SohScore
 
 
 class PipelineOrchestrator:
@@ -66,6 +67,8 @@ class PipelineOrchestrator:
         self._alarm_manager: AlarmManager | None = None
         # v1.1-②: 热失控前兆规则组标记（规则本身挂在 rule_engine 上）
         self._thermal_enabled = False
+        # v1.1-③: SOH 健康度估计器，可选；None 时管道行为与旧版完全一致
+        self._soh_estimator: SohEstimator | None = None
 
     def enable_anomaly_detection(
         self,
@@ -154,6 +157,35 @@ class PipelineOrchestrator:
             rule_engine.add_rule(rule)
         self._thermal_enabled = True
 
+    def enable_soh_estimation(
+        self,
+        min_interval_sec: float = 60.0,
+        baseline: SohBaseline | None = None,
+        weights: dict[str, float] | None = None,
+    ) -> None:
+        """启用电池健康度 SOH 估计 (v1.1-③)
+
+        与 enable_anomaly_detection 相互独立（SOH 观察所有帧，含正常帧），
+        与生命周期(v1.1-①)/热失控前兆(v1.1-②)可叠加启用。评估结果:
+        - 每 min_interval_sec 发布一条 {prefix}/soh 健康度快照
+        - 等级 degraded → warning 告警、replace → critical 告警
+          （instant 落库；SOH 是慢变量，不需要去抖/闭环那套）
+
+        Args:
+            min_interval_sec: 评估最小间隔秒（SOH 是慢变量，默认 60s）
+            baseline: 出厂基线与判废阈值，默认 SohBaseline()（400V 级乘用车包）
+            weights: 子项权重覆盖，默认 resistance 0.35 / cycles 0.30 /
+                     cell_consistency 0.20 / temp_consistency 0.05 /
+                     insulation 0.10（缺失特征自动重归一化）
+        """
+        from anomaly_detection.soh_estimator import SohEstimator
+
+        self._soh_estimator = SohEstimator(
+            baseline=baseline,
+            weights=weights,
+            min_interval_sec=min_interval_sec,
+        )
+
     def start(self) -> None:
         """启动管道: 开启broker、store、注册订阅"""
         self.broker.start()
@@ -237,6 +269,38 @@ class PipelineOrchestrator:
             # P4: Anomaly detection
             if self._anomaly_enabled:
                 self._run_anomaly_detection(sig_name, value, ts, vid)
+
+        # v1.1-③: SOH 健康度估计（独立开关；观察所有信号，含正常帧）
+        if self._soh_estimator is not None:
+            for sig_name, sig_data in signals.items():
+                self._soh_estimator.observe(sig_name, sig_data.get("value", 0.0), ts)
+            soh_score = self._soh_estimator.maybe_evaluate(ts)
+            if soh_score is not None:
+                self._publish_soh(soh_score, ts)
+
+    def _publish_soh(self, score: SohScore, ts: float) -> None:
+        """发布 SOH 快照；degraded/replace 时另发一条退化告警"""
+        self.publisher.publish_soh(
+            soh=score.soh,
+            grade=score.grade,
+            components=score.components,
+            reasons=score.reasons,
+            timestamp=ts,
+        )
+        estimator = self._soh_estimator
+        if estimator is None:
+            return
+        alert = estimator.to_alert(score)
+        if alert is not None:
+            severity, details = alert
+            # instant 落库（走 _on_alert_message 旧路径），SOH 告警低频且
+            # 每次评估携带最新值，不需要 alarm_id 生命周期那套
+            self.publisher.publish_alert(
+                alert_type="soh_degradation",
+                details=details,
+                severity=severity,
+                timestamp=ts,
+            )
 
     def _run_anomaly_detection(
         self, signal_name: str, value: float, timestamp: float, vehicle_id: str
@@ -362,6 +426,8 @@ class PipelineOrchestrator:
             if self._thermal_enabled:
                 anomaly_stats["thermal_protection"] = True
             result["anomaly_detection"] = anomaly_stats
+        if self._soh_estimator is not None:
+            result["soh"] = self._soh_estimator.stats
         return result
 
     def __enter__(self):
