@@ -264,6 +264,42 @@ class MqttPublisher:
         self.broker.publish(msg)
         self._msg_count += 1
 
+    def publish_soc(
+        self,
+        soc: float,
+        sigma: float,
+        soc_ocv: float | None = None,
+        soc_display: float | None = None,
+        soh_used: float = 1.0,
+        kalman_gain: float = 0.0,
+        timestamp: float | None = None,
+    ) -> None:
+        """发布 SOC 荷电状态估计快照 (v1.1-④)
+
+        SOC 是快变量但估计值本身平滑（EKF 已滤波），按节流周期发布一条。
+        下游订阅 {prefix}/soc 拿到融合 SOC + 不确定度 σ + 两路观测锚点
+        （OCV 映射值、BMS 自报值）+ 所用 SOH。sigma 大表示当前不确定
+        （刚冷启动/长时间断档/久无 OCV 观测）。
+        """
+        ts = timestamp if timestamp is not None else time.time()
+        payload = {
+            "timestamp": ts,
+            "vehicle_id": self.vehicle_id,
+            "soc": soc,
+            "sigma": sigma,
+            "soc_ocv": soc_ocv,
+            "soc_display": soc_display,
+            "soh_used": soh_used,
+            "kalman_gain": kalman_gain,
+        }
+        msg = MqttMessage(
+            topic=f"{self.topic_prefix}/soc",
+            payload=payload,
+            timestamp=ts,
+        )
+        self.broker.publish(msg)
+        self._msg_count += 1
+
     @property
     def messages_published(self) -> int:
         return self._msg_count

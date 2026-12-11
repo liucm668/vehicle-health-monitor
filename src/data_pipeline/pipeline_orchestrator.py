@@ -29,6 +29,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from anomaly_detection.anomaly_scorer import AnomalyScorer
     from anomaly_detection.feature_engine import SlidingWindowFeatureEngine
     from anomaly_detection.rule_engine import RuleEngine
+    from anomaly_detection.soc_estimator import SocEstimator
     from anomaly_detection.soh_estimator import SohBaseline, SohEstimator, SohScore
 
 
@@ -69,6 +70,11 @@ class PipelineOrchestrator:
         self._thermal_enabled = False
         # v1.1-③: SOH 健康度估计器，可选；None 时管道行为与旧版完全一致
         self._soh_estimator: SohEstimator | None = None
+        # v1.1-④: SOC 荷电状态估计器（EKF），可选；None 时管道行为与旧版一致
+        self._soc_estimator: SocEstimator | None = None
+        self._soc_min_interval_sec: float = 5.0
+        self._soc_last_publish: float | None = None
+        self._soc_last_temp: float | None = None
 
     def enable_anomaly_detection(
         self,
@@ -186,6 +192,56 @@ class PipelineOrchestrator:
             min_interval_sec=min_interval_sec,
         )
 
+    def enable_soc_estimation(
+        self,
+        rated_capacity_ah: float = 100.0,
+        min_interval_sec: float = 5.0,
+        link_soh: bool = True,
+        cell_resistance_mohm: float = 1.0,
+        initial_soc: float | None = None,
+        discharge_negative: bool = True,
+        disagreement_threshold_pct: float = 10.0,
+    ) -> None:
+        """启用 SOC 荷电状态估计 (v1.1-④)
+
+        安时积分 + OCV-SOC 查表用标量 EKF 融合，有效容量按 SOH×温度修正。
+        与 SOH(v1.1-③) 可叠加：link_soh=True 时 SOC 惰性读取 SOH 估计器的
+        最新 soh 值修正有效容量（SOH 还没估出来时自动回退 1.0，不阻塞冷启动）。
+
+        从 BMS_VOLTAGE_01 帧取 PackCurrent/MaxCellVoltage/MinCellVoltage（同帧），
+        从 BMS_STATUS_01 取 SOC_Display（仅偏差监控，不融合），从 BMS_TEMP_01
+        取 BatteryTemp（缓存做容量温度修正）。结果:
+        - 每 min_interval_sec 发布一条 {prefix}/soc 快照
+        - 估计值与 SOC_Display 持续偏差 → soc_disagreement 告警（warning，instant）
+
+        Args:
+            rated_capacity_ah: 额定容量 Ah（满新电池），默认 100
+            min_interval_sec: SOC 快照发布最小间隔秒（默认 5s，快变量但已滤波）
+            link_soh: 是否用 SOH 修正有效容量（默认 True）
+            cell_resistance_mohm: 单体直流内阻 mΩ，用于端电压→OCV 的 IR 修正
+            initial_soc: 初始 SOC %；None=冷启动等首次 OCV/Display 观测
+            discharge_negative: True=负电流为放电（项目 DBC 夹具约定）
+            disagreement_threshold_pct: 估计与自报 SOC 偏差告警阈值 %
+        """
+        from anomaly_detection.soc_estimator import SocEstimator
+
+        self._soc_estimator = SocEstimator(
+            rated_capacity_ah=rated_capacity_ah,
+            initial_soc=initial_soc,
+            cell_resistance_mohm=cell_resistance_mohm,
+            soh_provider=self._current_soh if link_soh else None,
+            discharge_negative=discharge_negative,
+            disagreement_threshold_pct=disagreement_threshold_pct,
+        )
+        self._soc_min_interval_sec = min_interval_sec
+        self._soc_last_publish = None
+        self._soc_last_temp = None
+
+    def _current_soh(self) -> float | None:
+        """惰性回调：供 SocEstimator 读取当前 SOH（未启用/未估出时 None）。"""
+        est = self._soh_estimator
+        return est.soh if est is not None else None
+
     def start(self) -> None:
         """启动管道: 开启broker、store、注册订阅"""
         self.broker.start()
@@ -278,6 +334,10 @@ class PipelineOrchestrator:
             if soh_score is not None:
                 self._publish_soh(soh_score, ts)
 
+        # v1.1-④: SOC 荷电状态估计（独立开关；观察 BMS 电压/电流/SOC 帧）
+        if self._soc_estimator is not None:
+            self._feed_soc_estimator(signals, ts)
+
     def _publish_soh(self, score: SohScore, ts: float) -> None:
         """发布 SOH 快照；degraded/replace 时另发一条退化告警"""
         self.publisher.publish_soh(
@@ -299,6 +359,70 @@ class PipelineOrchestrator:
                 alert_type="soh_degradation",
                 details=details,
                 severity=severity,
+                timestamp=ts,
+            )
+
+    def _feed_soc_estimator(self, signals: dict, ts: float) -> None:
+        """把一帧 BMS 信号喂给 SOC 估计器，并按节流发布快照。
+
+        信号跨帧到达：PackCurrent/MaxCellVoltage/MinCellVoltage 同在
+        BMS_VOLTAGE_01，SOC_Display 在 BMS_STATUS_01，BatteryTemp 在
+        BMS_TEMP_01。温度是慢变量，跨帧缓存最近值做容量修正即可。
+        """
+        est = self._soc_estimator
+        if est is None:
+            return
+        if "BatteryTemp" in signals:
+            self._soc_last_temp = signals["BatteryTemp"].get("value")
+        temp = self._soc_last_temp
+
+        current = None
+        if "PackCurrent" in signals:
+            current = signals["PackCurrent"].get("value")
+            est.observe_current(current, ts, temp_c=temp)
+
+        vmax = signals.get("MaxCellVoltage", {}).get("value")
+        vmin = signals.get("MinCellVoltage", {}).get("value")
+        if vmax is not None and vmin is not None:
+            est.observe_cell_voltage(
+                (vmax + vmin) / 2.0, ts, current_a=(current or 0.0), temp_c=temp
+            )
+        elif vmax is not None:
+            est.observe_cell_voltage(vmax, ts, current_a=(current or 0.0), temp_c=temp)
+
+        if "SOC_Display" in signals:
+            est.observe_display_soc(signals["SOC_Display"].get("value"), ts)
+
+        self._maybe_publish_soc(ts)
+
+    def _maybe_publish_soc(self, ts: float) -> None:
+        """按 min_interval_sec 节流发布 SOC 快照；偏差告警即时消费。"""
+        est = self._soc_estimator
+        if est is None or not est.initialized:
+            return
+        due = (
+            self._soc_last_publish is None
+            or (ts - self._soc_last_publish) >= self._soc_min_interval_sec
+        )
+        if due:
+            snap = est.estimate(ts)
+            if snap is not None:
+                self.publisher.publish_soc(
+                    soc=snap.soc,
+                    sigma=round(est.sigma, 3),
+                    soc_ocv=snap.soc_ocv,
+                    soc_display=snap.soc_display,
+                    soh_used=snap.soh_used,
+                    kalman_gain=snap.kalman_gain,
+                    timestamp=ts,
+                )
+                self._soc_last_publish = ts
+        alert = est.take_disagreement_alert()
+        if alert is not None:
+            self.publisher.publish_alert(
+                alert_type="soc_disagreement",
+                details=alert,
+                severity="warning",
                 timestamp=ts,
             )
 
@@ -428,6 +552,8 @@ class PipelineOrchestrator:
             result["anomaly_detection"] = anomaly_stats
         if self._soh_estimator is not None:
             result["soh"] = self._soh_estimator.stats
+        if self._soc_estimator is not None:
+            result["soc"] = self._soc_estimator.stats
         return result
 
     def __enter__(self):

@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-430%20passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/Tests-491%20passing-brightgreen)]()
 [![Status](https://img.shields.io/badge/Status-P6%20done-blue)]()
 
 ## 📋 项目概述
@@ -29,6 +29,8 @@
 - **AI异常检测**: GB/T 38661规则引擎 + 滑动窗口特征工程 + Isolation Forest融合评分
 - **报警生命周期**: 去抖确认→严重级升级→恢复闭环→冷却抑制的五状态状态机，把逐帧告警驯成「一条有始有终的记录」（active/cleared），看板置顶高亮未恢复报警
 - **热失控前兆预警**: GB 38031 四条热失控规则——温升速率 dT/dt、电压骤降 PlungeRule（带方向）、绝缘劣化 TrendRule（滑窗最小二乘斜率+R²门控）、「温升快+压差大」CompositeRule 复合判定（触发即 critical，深拷贝子规则杜绝状态串扰），`enable_thermal_protection()` 一行接入管道
+- **SOH健康度评估**: 最小二乘在线拟合内阻（压降/电流）+ 五子项加权（容量保持率/内阻增长率/温度敏感度/一致性/循环次数，缺失项重归一化）+ EMA平滑 + 分级退化告警，`enable_soh_estimation()` 一行接入管道，容量保持率直接反哺 SOC 估计
+- **SOC荷电状态估计**: 扩展卡尔曼滤波(EKF)融合库仑计数(电流积分)与 OCV-SOC 查表观测两路独立信息，大电流时观测方差自动膨胀降权、IR修正还原端电压背后的 OCV、有效容量随 SOH×温度因子联动；估计器把 BMS 自报的 SOC_Display 留作独立校验不融合（专抓 BMS 说谎），持续大偏差触发 `soc_disagreement` 告警，`enable_soc_estimation()` 一行接入管道
 - **UDS诊断协议**: ISO 14229完整实现（7个核心服务），会话状态机 + DTC状态位掩码 + 安全访问
 - **UDS over CAN**: ISO 15765-2 (ISO-TP) 分段传输层，SF/FF/CF/FC 四种帧型 + 块大小/STmin 流控，诊断仪侧与 ECU 侧各一个状态机，`UdsClient` 靠结构化类型换传输层而一行不改
 - **可视化看板**: Streamlit实时监控面板，信号波形 + 异常趋势 + 告警分析一体化展示
@@ -69,7 +71,8 @@ vehicle-health-monitor/
 │   │   ├── anomaly_scorer.py # 规则+ML融合评分（WARNING/CRITICAL分级）
 │   │   ├── alarm_manager.py # v1.1-①: 报警生命周期状态机（去抖/升级/恢复/冷却）
 │   │   ├── thermal_rules.py # v1.1-②: 热失控前兆规则（骤降/趋势拟合/复合判定）
-│   │   └── soh_estimator.py # v1.1-③: SOH健康度（内阻拟合+五子项加权+EMA+分级告警）
+│   │   ├── soh_estimator.py # v1.1-③: SOH健康度（内阻拟合+五子项加权+EMA+分级告警）
+│   │   └── soc_estimator.py # v1.1-④: SOC荷电状态（EKF融合库仑计数+OCV观测，独立校验BMS自报）
 │   └── uds_protocol/        # P5: UDS诊断协议 (ISO 14229) + P6: UDS over CAN
 │       ├── constants.py     # SID/NRC/Session/DTC枚举定义
 │       ├── message.py       # UDS消息序列化/反序列化
@@ -82,7 +85,7 @@ vehicle-health-monitor/
 │       └── can_transport.py # P6: CanLink抽象 + 诊断仪侧/ECU侧两个传输实现
 ├── dashboard/
 │   └── app.py               # Streamlit实时监控面板（v1.1 含AI异常分析+活跃报警面板）
-├── tests/                   # 单元测试 (430 tests)
+├── tests/                   # 单元测试 (491 tests)
 ├── data/dbc_files/          # DBC通信矩阵文件
 │   ├── sample_powertrain.dbc      # 3报文/14信号，11位标准帧，全Intel小端（讲语法用）
 │   └── sample_bms_gbt38661.dbc    # 6报文/26信号，29位扩展帧，全Motorola大端（真车BMS）
@@ -93,6 +96,7 @@ vehicle-health-monitor/
 │   ├── alarm_lifecycle_demo.py # v1.1-①: 报警生命周期演示（去抖→升级→恢复→冷却抑制→再触发）
 │   ├── thermal_runaway_demo.py # v1.1-②: 热失控前兆演示（绝缘劣化→内短路→前兆critical全链路）
 │   ├── soh_degradation_demo.py # v1.1-③: SOH退化时间线演示（出厂→1年→3年→近寿终四阶段打分）
+│   ├── soc_drive_cycle_demo.py # v1.1-④: SOC驾驶循环演示（+2A传感器偏差下纯库仑漂移 vs EKF修正，打印RMSE对比）
 │   ├── uds_demo.py          # UDS诊断流程演示（进程内直连）
 │   └── uds_over_can_demo.py # P6: UDS over CAN演示（打印线上每一帧的分段过程）
 └── pyproject.toml           # Python项目配置
@@ -118,7 +122,7 @@ python -m venv .venv
 source .venv/bin/activate  # Linux/Mac
 # .venv\Scripts\activate   # Windows
 
-# 3. 运行全部测试 (430 tests, ~95s；可选依赖缺失时相应用例 skip)
+# 3. 运行全部测试 (491 tests, ~105s；可选依赖缺失时相应用例 skip)
 python -m unittest discover -s tests -p "test_*.py" -v
 
 # 4. 运行演示脚本
@@ -135,6 +139,10 @@ python scripts/anomaly_detection_demo.py
 python scripts/alarm_lifecycle_demo.py
 #    热失控前兆：41帧时间线演绎「绝缘劣化→内短路→前兆critical」全链路（纯逻辑，零依赖）
 python scripts/thermal_runaway_demo.py
+#    SOH退化时间线：出厂→1年→3年→近寿终四阶段打分，内阻拟合+子项分解（纯逻辑，零依赖）
+python scripts/soh_degradation_demo.py
+#    SOC驾驶循环：+2A传感器偏差下纯库仑漂移 vs EKF融合修正，打印RMSE对比（纯逻辑，零依赖）
+python scripts/soc_drive_cycle_demo.py
 python scripts/uds_demo.py
 #    UDS over CAN：在 python-can 的虚拟总线上自起 ECU 侧节点，逐帧打印 ISO-TP 分段过程
 #    （需 pip install python-can pyserial；接实车则加 --no-loopback --interface slcan --channel COM3）
@@ -157,6 +165,7 @@ streamlit run dashboard/app.py
 | **v1.1-①** | 报警生命周期：AlarmManager状态机 + alerts表active/cleared闭环 + 看板活跃报警面板 | 31 | ✅ 完成 |
 | **v1.1-②** | 热失控前兆规则组：PlungeRule/TrendRule/CompositeRule + `enable_thermal_protection()` 管道接线 | 36 | ✅ 完成 |
 | **v1.1-③** | SOH健康度评估：内阻最小二乘拟合 + 五子项加权(缺失重归一化) + EMA平滑 + `/soh`快照 + 分级退化告警 + `enable_soh_estimation()` 管道接线 | 42 | ✅ 完成 |
+| **v1.1-④** | SOC荷电状态估计：EKF融合库仑计数+OCV-SOC观测 + IR修正 + SOH/温度容量联动 + BMS自报独立校验(soc_disagreement告警) + `enable_soc_estimation()` 管道接线 | 61 | ✅ 完成 |
 
 ### 测试统计
 
@@ -166,19 +175,22 @@ streamlit run dashboard/app.py
 # 方式一：pytest（推荐，需装 dev extra）
 python -m pytest tests -q
 # 388 passed in 80.45s                              ← v1.1-② 时点
-# 430 passed in 93.25s                              ← 当前（v1.1-③），全量依赖，0 skip
+# 430 passed in 93.25s                              ← v1.1-③ 时点
+# 491 passed in 105.76s                             ← 当前（v1.1-④），全量依赖，0 skip
 
 # 方式二：标准库 unittest —— 零额外依赖，裸环境也能跑
 python -m unittest discover -s tests -p "test_*.py"
 # Ran 388 tests in 78.371s — OK                     ← v1.1-② 时点
-# Ran 430 tests in 90.934s — OK                     ← 当前（v1.1-③），全量依赖
+# Ran 430 tests in 90.934s — OK                     ← v1.1-③ 时点
+# Ran 491 tests in 103.293s — OK                    ← 当前（v1.1-④），全量依赖
 
 # 带覆盖率（.coverage / htmlcov/ 已在 .gitignore 中）
 python -m pytest tests --cov=src --cov-report=term-missing
 ```
 
 **测试数随依赖浮动**：可选依赖缺失时对应用例是 skip 而不是失败。
-裸环境（只有 numpy）实测 `283 passed, 38 skipped`，
+裸环境（只有 numpy）`453 passed, 38 skipped`（= 全量 491 减去下表的依赖门控 skip；
+SOC/SOH/热失控/报警等纯逻辑用例不依赖任何可选包，裸环境照跑），
 每处 skip 都有 `@unittest.skipUnless(find_spec(...))` 门控：
 
 | 缺的包 | skip 数 | 门控的测试类 |
@@ -252,7 +264,7 @@ uv pip install --python .venv/Scripts/python.exe amqtt
 ### 项目整体亮点
 - **零外部依赖设计**：InProcessBroker替代MQTT、SQLite替代TSDB，展示架构权衡能力
 - **端到端数据链路**：VirtualECU → CAN解码 → MQTT → 时序存储 → AI检测 → Dashboard
-- **321个单元测试**：覆盖解析器、管道、AI模型、UDS协议、ISO-TP、实车适配层全链路；可选依赖缺失时 skip 而非失败，裸环境 283 个照跑
+- **491个单元测试**：覆盖解析器、管道、AI模型、报警生命周期、热失控前兆、SOH/SOC估计、UDS协议、ISO-TP、实车适配层全链路；可选依赖缺失时 skip 而非失败，裸环境 453 个照跑
 - **车辆工程视角**：DBC/SAE J1939/GB/T 38661/ISO 14229/ISO 15765-2标准驱动开发
 
 ## 📚 技术参考
