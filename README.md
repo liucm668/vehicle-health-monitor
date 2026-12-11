@@ -4,7 +4,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-352%20passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/Tests-388%20passing-brightgreen)]()
 [![Status](https://img.shields.io/badge/Status-P6%20done-blue)]()
 
 ## 📋 项目概述
@@ -28,6 +28,7 @@
 - **时序数据管道**: InProcessBroker消息队列 + SQLite WAL存储，零外部依赖的数据采集链路
 - **AI异常检测**: GB/T 38661规则引擎 + 滑动窗口特征工程 + Isolation Forest融合评分
 - **报警生命周期**: 去抖确认→严重级升级→恢复闭环→冷却抑制的五状态状态机，把逐帧告警驯成「一条有始有终的记录」（active/cleared），看板置顶高亮未恢复报警
+- **热失控前兆预警**: GB 38031 四条热失控规则——温升速率 dT/dt、电压骤降 PlungeRule（带方向）、绝缘劣化 TrendRule（滑窗最小二乘斜率+R²门控）、「温升快+压差大」CompositeRule 复合判定（触发即 critical，深拷贝子规则杜绝状态串扰），`enable_thermal_protection()` 一行接入管道
 - **UDS诊断协议**: ISO 14229完整实现（7个核心服务），会话状态机 + DTC状态位掩码 + 安全访问
 - **UDS over CAN**: ISO 15765-2 (ISO-TP) 分段传输层，SF/FF/CF/FC 四种帧型 + 块大小/STmin 流控，诊断仪侧与 ECU 侧各一个状态机，`UdsClient` 靠结构化类型换传输层而一行不改
 - **可视化看板**: Streamlit实时监控面板，信号波形 + 异常趋势 + 告警分析一体化展示
@@ -66,7 +67,8 @@ vehicle-health-monitor/
 │   │   ├── feature_engine.py # O(1)滑动窗口特征工程（8维特征）
 │   │   ├── ml_detector.py   # Isolation Forest无监督检测
 │   │   ├── anomaly_scorer.py # 规则+ML融合评分（WARNING/CRITICAL分级）
-│   │   └── alarm_manager.py # v1.1: 报警生命周期状态机（去抖/升级/恢复/冷却）
+│   │   ├── alarm_manager.py # v1.1-①: 报警生命周期状态机（去抖/升级/恢复/冷却）
+│   │   └── thermal_rules.py # v1.1-②: 热失控前兆规则（骤降/趋势拟合/复合判定）
 │   └── uds_protocol/        # P5: UDS诊断协议 (ISO 14229) + P6: UDS over CAN
 │       ├── constants.py     # SID/NRC/Session/DTC枚举定义
 │       ├── message.py       # UDS消息序列化/反序列化
@@ -79,7 +81,7 @@ vehicle-health-monitor/
 │       └── can_transport.py # P6: CanLink抽象 + 诊断仪侧/ECU侧两个传输实现
 ├── dashboard/
 │   └── app.py               # Streamlit实时监控面板（v1.1 含AI异常分析+活跃报警面板）
-├── tests/                   # 单元测试 (352 tests)
+├── tests/                   # 单元测试 (388 tests)
 ├── data/dbc_files/          # DBC通信矩阵文件
 │   ├── sample_powertrain.dbc      # 3报文/14信号，11位标准帧，全Intel小端（讲语法用）
 │   └── sample_bms_gbt38661.dbc    # 6报文/26信号，29位扩展帧，全Motorola大端（真车BMS）
@@ -87,7 +89,8 @@ vehicle-health-monitor/
 │   ├── can_capture.py       # CAN采集CLI工具
 │   ├── data_pipeline_demo.py # 端到端数据管道演示
 │   ├── anomaly_detection_demo.py # AI异常检测演示
-│   ├── alarm_lifecycle_demo.py # v1.1: 报警生命周期演示（去抖→升级→恢复→冷却抑制→再触发）
+│   ├── alarm_lifecycle_demo.py # v1.1-①: 报警生命周期演示（去抖→升级→恢复→冷却抑制→再触发）
+│   ├── thermal_runaway_demo.py # v1.1-②: 热失控前兆演示（绝缘劣化→内短路→前兆critical全链路）
 │   ├── uds_demo.py          # UDS诊断流程演示（进程内直连）
 │   └── uds_over_can_demo.py # P6: UDS over CAN演示（打印线上每一帧的分段过程）
 └── pyproject.toml           # Python项目配置
@@ -113,7 +116,7 @@ python -m venv .venv
 source .venv/bin/activate  # Linux/Mac
 # .venv\Scripts\activate   # Windows
 
-# 3. 运行全部测试 (352 tests, ~70s；可选依赖缺失时相应用例 skip)
+# 3. 运行全部测试 (388 tests, ~85s；可选依赖缺失时相应用例 skip)
 python -m unittest discover -s tests -p "test_*.py" -v
 
 # 4. 运行演示脚本
@@ -128,6 +131,8 @@ python scripts/data_pipeline_demo.py
 python scripts/anomaly_detection_demo.py
 #    报警生命周期：一帧帧喂越限观测，打印状态机每个事件（纯逻辑，零依赖，秒级跑完）
 python scripts/alarm_lifecycle_demo.py
+#    热失控前兆：41帧时间线演绎「绝缘劣化→内短路→前兆critical」全链路（纯逻辑，零依赖）
+python scripts/thermal_runaway_demo.py
 python scripts/uds_demo.py
 #    UDS over CAN：在 python-can 的虚拟总线上自起 ECU 侧节点，逐帧打印 ISO-TP 分段过程
 #    （需 pip install python-can pyserial；接实车则加 --no-loopback --interface slcan --channel COM3）
@@ -148,6 +153,7 @@ streamlit run dashboard/app.py
 | **P5** | UDS诊断协议：ISO 14229服务 + 会话管理 + DTC | 34 | ✅ 完成 |
 | **P6** | OBD-II实车对接 + 云端部署：CANBusReader适配层 + 真实MQTT broker + UDS over CAN(ISO-TP) | 187 | ✅ 完成 |
 | **v1.1-①** | 报警生命周期：AlarmManager状态机 + alerts表active/cleared闭环 + 看板活跃报警面板 | 31 | ✅ 完成 |
+| **v1.1-②** | 热失控前兆规则组：PlungeRule/TrendRule/CompositeRule + `enable_thermal_protection()` 管道接线 | 36 | ✅ 完成 |
 
 ### 测试统计
 
@@ -156,11 +162,11 @@ streamlit run dashboard/app.py
 ```bash
 # 方式一：pytest（推荐，需装 dev extra）
 python -m pytest tests -q
-# 352 passed in 72.48s                              ← 全量依赖，0 skip
+# 388 passed in 80.45s                              ← 全量依赖，0 skip
 
 # 方式二：标准库 unittest —— 零额外依赖，裸环境也能跑
 python -m unittest discover -s tests -p "test_*.py"
-# Ran 352 tests in 70.009s — OK                     ← 全量依赖
+# Ran 388 tests in 78.371s — OK                     ← 全量依赖
 
 # 带覆盖率（.coverage / htmlcov/ 已在 .gitignore 中）
 python -m pytest tests --cov=src --cov-report=term-missing

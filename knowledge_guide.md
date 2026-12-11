@@ -19,7 +19,8 @@
 - [第九章 P6 实车与云端对接](#第九章-p6-实车与云端对接)
 - [第十章 UDS over CAN：把诊断协议搬上总线](#第十章-uds-over-can把诊断协议搬上总线iso-15765-2)
 - [第十一章 报警生命周期：把逐帧告警驯成一条有始有终的记录](#第十一章-报警生命周期把逐帧告警驯成一条有始有终的记录)
-- [第十二章 工程能力总结](#第十二章-工程能力总结)
+- [第十二章 热失控前兆预警规则组：把 GB 38031 前兆链做成可组合的规则](#第十二章-热失控前兆预警规则组把-gb-38031-前兆链做成可组合的规则)
+- [第十三章 工程能力总结](#第十三章-工程能力总结)
 
 ---
 
@@ -1833,9 +1834,130 @@ ev = alarm_manager.update(key, violated, ts, severity=..., score=..., value=...)
 
 ---
 
-## 第十二章 工程能力总结
+## 第十二章 热失控前兆预警规则组：把 GB 38031 前兆链做成可组合的规则
 
-### 12.1 项目技术栈一览
+> 对应代码：`src/anomaly_detection/thermal_rules.py`（394 行）+ `tests/test_thermal_rules.py`（36 用例）
+> + `scripts/thermal_runaway_demo.py`。管道接线：`PipelineOrchestrator.enable_thermal_protection()`。
+
+### 12.1 为什么单信号规则不够
+
+GB 38031-2020 要求电池系统具备热失控报警能力。热失控不是突变，有一条可观测的前兆链：
+
+```
+内短路 → 单体电压骤降 / 压差拉大 → 温升加速 → 绝缘劣化 → 热失控
+```
+
+拿现有的三种规则去套这条链，每一种都差一口气：
+
+| 现有规则 | 看什么 | 套热失控链的缺口 |
+|---------|--------|-----------------|
+| ThresholdRule | 单点越限 | 绝缘缓慢劣化时**任何单点都在范围内** |
+| RateOfChangeRule | 相邻两帧之差 | 帧间差 1.2kΩ 不显眼；且 `abs()` **不辨方向**，涨也报 |
+| ConsistencyRule | 两信号互相对账 | 压差 0.35V 可能只是一致性老化，单看是 warning |
+
+真实前兆的画像是「**多个弱信号在时间上关联出现**」——温升快可能是快充，压差大可能是老化，但两者在 10 秒内同时成立，就是内短路发展期。所以 v1.1-② 补的不是阈值，是三种**新的判定维度**：带方向的骤降、拉窗看走向的趋势、跨信号跨时间的复合。
+
+### 12.2 四条规则一览
+
+| # | 规则 | 信号 | 判据 | 抓什么 |
+|---|------|------|------|--------|
+| 1 | `RateOfChangeRule`（复用） | BatteryTemp | \|dT/dt\| > 1.0 °C/s | 温升加速 |
+| 2 | `PlungeRule` | MinCellVoltage | 2s 窗口内**向下**跳水 ≥ 0.3V | 内短路电压特征 |
+| 3 | `TrendRule` | InsulationResistance | 20 点窗口最小二乘斜率 ≤ -1 kΩ/s 且 R² ≥ 0.5 | 绝缘持续劣化 |
+| 4 | `CompositeRule` | （温升+压差） | 「规则1 + 压差>0.1V」10s 内同时命中 | 热失控前兆，**critical** |
+
+分数设计对齐 `AnomalyScorer`（score ≥ 0.6 → critical）：Plunge/Trend 刚触发 ≈ 0.4（warning），超限越多分越高（`(overshoot-1)*0.5+0.4` / `(overshoot-1)*0.6+0.4`，封顶 1.0）；Composite 触发即 `0.6 + 0.4*avg(子分数)` ≥ 0.6——**热失控前兆没有"温和"档**。
+
+### 12.3 PlungeRule：带方向的变化率
+
+`RateOfChangeRule` 用 `abs()`，电压上跳（充电恢复）也会报；内短路的特征是**只跌**。PlungeRule 在滑动时间窗口（`deque[(ts, value)]`）内比较窗口首值与当前值：
+
+```python
+while self._window and timestamp - self._window[0][0] > self.window_sec:
+    self._window.popleft()          # 驱逐过期点（含当前点保留）
+drop = head_value - value           # 有符号：只有下跌为正
+if drop < self.max_drop: return None
+```
+
+**窗口边界是个刻意的选择**：驱逐条件是 `> window_sec` 而非 `>=`，所以 t=31 时窗口仍含 t=29 的头点（31-29=2 不大于 2），跳水余波还能报一帧——骤降是**事件不是状态**，报完 t30~t31 两帧就闭嘴，之后的持续下探由复合规则接力。
+
+### 12.4 TrendRule：滑窗最小二乘 + R² 门控
+
+阈值规则看"点"，变化率规则看"两帧"，趋势规则看"一段历史的走向"。窗口满 `window_size` 个点后做最小二乘拟合：
+
+```python
+slope = sxy / sxx
+r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 1.0   # 常数序列视为完美拟合
+violated = slope <= -self.min_slope                  # direction="falling"
+if not violated or r2 < self.min_r2: return None
+```
+
+`min_r2` 是**区分"持续劣化"与"来回震荡"**的关键：锯齿波的整体斜率也可能为负，但线性拟合优度低，不算趋势。演示里绝缘电阻以 -1.2 kΩ/s 匀速劣化，t24 时窗口（5 个恒定点 + 15 个下降点）拟合出斜率 -1.047、R²=0.973——比"纯下降段凑满 20 点"更早报警，因为拟合看的是整段走向。
+
+### 12.5 CompositeRule：组合判定的三个坑
+
+「多个子条件在关联时间窗内**同时满足**才触发」听起来简单，实现里踩了三个必须绕开的坑：
+
+1. **子规则必须 deepcopy**。`CompositeRule` 的子条件里有 `RateOfChangeRule("BatteryTemp")`，引擎顶层也挂了一条同信号的实例。若共享引用，两处 `check()` 交替消费同一个 `_prev_value`，变化率计算全乱。构造时 `[copy.deepcopy(c) for c in conditions]` 从物理上隔绝。
+2. **ConsistencyRule 的参考值要转发**。引擎在 `_run_anomaly_detection` 里只对自己**直属**的 ConsistencyRule 调 `update_reference()`，不知道复合规则肚子里还藏了一条。所以 `check()` 第一步把每个 `(signal, value)` 转发给所有 ConsistencyRule 子规则，否则参考值永远停在初始状态。
+3. **fired_now 门控防告警轰炸**。命中记录在 `correlation_sec` 内保鲜（每个子规则一条 `deque(maxlen=4)`），若不做门控，保鲜期内**任何无关信号**的评估都会重新满足 `all(...)` 而带发一条 critical。修法是只有本次调用有子规则**新命中**才做组合判定；条件持续时子规则每帧再命中、复合随之再触发，语义等价。
+
+判定核心：
+
+```python
+satisfied = all(dq for dq in self._hits)      # require="all"
+score = min(1.0, 0.6 + 0.4 * avg_score)       # 分数下限 → 必 critical
+```
+
+### 12.6 管道接线：enable_thermal_protection()
+
+```python
+pipeline.enable_anomaly_detection()      # 7 条 BMS 标准规则
+pipeline.enable_thermal_protection()     # 追加 4 条热失控规则（共 11 条）
+pipeline.enable_alarm_lifecycle(...)     # 可与 v1.1-① 叠加
+```
+
+- 没开 `enable_anomaly_detection()` 时自动先开（热失控规则组默认建立在标准规则组之上）；
+- 四条规则追加进**同一个 RuleEngine**，评估路径、评分融合、MQTT 告警链路零改动；
+- `RuleEngine.reset()` 改为鸭子类型识别（`hasattr(rule, "reset")`），旧规则中只有 RateOfChangeRule 有 reset()，**行为与之前完全一致**；
+- 与生命周期叠加时复合规则天然受益：触发即 critical 走状态机，持续命中不轰炸，恢复后闭环；
+- `stats["anomaly_detection"]["thermal_protection"] = True` 标记可观测。
+
+### 12.7 演示：41 帧讲完一条前兆链
+
+`scripts/thermal_runaway_demo.py` 把 t0~t40 分成四幕：正常（t0-4）→ 绝缘缓慢劣化 -1.2kΩ/s（t5-29）→ 内短路征兆：温升 +1.5°C/s、MinCell 3.88→3.55 跳水、压差拉到 0.35V（t30）→ 热失控发展（t31-40）。连续帧告警折叠成事件流后输出：
+
+```
+⚠️ [warning ] trend_InsulationResistance…  t24~t40 ×17帧   ← 单点都在范围内也能看见"持续变坏"
+⚠️ [warning ] rate_BatteryTemp_max1.0°C/s  t30~t40 ×11帧   ← 温升单看可能是快充
+⚠️ [warning ] plunge_MinCellVoltage…       t30~t31 ×2帧    ← 骤降是事件不是状态
+🔥 [critical] thermal_runaway_precursor    t30~t40 ×11帧   ← 两个 warning 关联成立 = 内短路画像
+```
+
+### 12.8 测试里的两个教训
+
+- **IEEE754 浮点陷阱**：`3.90 - 3.60 = 0.29999…978 < 0.3`，阈值边界测试"应该触发"却不触发。十进制小数在二进制下不精确，**边界用例必须用二进制可精确表示的值**（如 max_drop=0.5、4.0→3.5）。
+- **suppressed 的语义**：active 期间的重复越限**不计** suppressed（防轰炸的证据是落库仍只有一条记录），suppressed 只记冷却期被压制的违规——冷却时长为 0 时恒为 0。测试断言写错过一次，逼着把语义在注释里钉死。
+
+36 个用例分九类：Plunge(9) / Trend(9) / Composite(8) / 预设规则组(2) / 引擎集成(2) / 评分分级(2) / 管道端到端(2) / 生命周期叠加(1) / 旧行为对照组(1)。端到端用例断言精确到条数：即时模式下 8 帧时间线**恰好 4 条告警**（t5 温升+复合各 1，t6/t7 复合在 MaxCell 评估上各 1，无关信号不带发）——这条断言就是 fired_now 门控的回归保护。
+
+### 12.9 设计决策表
+
+| 决策 | 备选 | 为什么这么选 |
+|------|------|-------------|
+| 复合规则做成 DetectionRule 子类 | 独立评估层 | 直接 add_rule 进现有引擎，评分/MQTT/生命周期链路零改动 |
+| 子规则 deepcopy | 共享引用 + 手动同步 | 状态串扰是最难查的 bug，物理隔绝一劳永逸 |
+| score 下限 0.6 | 子分数加权平均 | 热失控前兆必须 critical，不能被平均成 warning |
+| 命中保鲜 correlation_sec | 只认同帧同时命中 | 前兆的信号有先后（温升先到、压差后到），关联窗才符合物理过程 |
+| fired_now 门控 | 保鲜期内任意评估可触发 | 无关信号带发告警 = 告警轰炸，v1.1-① 刚治好的病不能复发 |
+| reset() 鸭子类型 | isinstance 白名单 | 新有状态规则即插即用，引擎不用再改 |
+| 默认关闭（不调 enable 即旧行为） | 默认开启 | 与 v1.1-① 同一原则：向后兼容，现有告警行为一字不变 |
+
+---
+
+## 第十三章 工程能力总结
+
+### 13.1 项目技术栈一览
 
 | 层级 | 技术 | 简历关键词 |
 |------|------|-----------|
@@ -1845,11 +1967,12 @@ ev = alarm_manager.update(key, violated, ts, severity=..., score=..., value=...)
 | 时序存储 | SQLite WAL + Parquet | TSDB, 批量写入优化 |
 | 异常检测 | 规则引擎 + IsolationForest | ISO 26262, GB/T 38661 |
 | 报警管理 | **报警生命周期状态机**（去抖/升级/闭环/冷却抑制） | Alert Lifecycle, active/cleared |
+| 热失控预警 | **热失控前兆规则组**（骤降/趋势拟合/复合判定，触发即 critical） | GB 38031, dT/dt, Composite Rules |
 | 诊断协议 | UDS ISO 14229全栈实现 + **ISO 15765-2 (ISO-TP) 传输层** | OBD-II, DTC管理, UDS over CAN |
 | 可视化 | Streamlit Dashboard | 实时监控, 数据看板 |
-| 测试 | unittest 352个用例（全量依赖 0 skip；可选依赖缺失时相应用例 skip） | TDD, 覆盖率, 测试替身 |
+| 测试 | unittest 388个用例（全量依赖 0 skip；可选依赖缺失时相应用例 skip） | TDD, 覆盖率, 测试替身 |
 
-### 12.2 面试话术要点
+### 13.2 面试话术要点
 
 1. **不要说"我用了Python"** → 说"基于SAE J1939标准实现了CAN报文解析链路"
 2. **不要说"做了异常检测"** → 说"设计了规则+ML融合的BMS异常评分体系，符合GB/T 38661"
@@ -1867,8 +1990,12 @@ ev = alarm_manager.update(key, violated, ts, severity=..., score=..., value=...)
 8. **不要说"做了告警功能"** → 说"设计了报警生命周期状态机：连帧确认去抖、严重级只升不降原地改写、
    恢复确认后 clear_time 闭环、冷却期抑制防抖——16 帧越限只落 2 条记录，
    还能回答每次报警持续多久、烧到过几级；旧库 ALTER TABLE 原地迁移，不开开关行为一字不变"
+9. **不要说"加了几个热失控规则"** → 说"把 GB 38031 热失控前兆链做成可组合规则组：带方向的骤降规则、
+   滑窗最小二乘+R²门控的趋势规则、跨信号关联窗的复合规则——温升快和压差大单看都是 warning，
+   10 秒内同时成立就是内短路画像，复合判定分数下限 0.6 保证触发即 critical；
+   子规则 deepcopy 杜绝状态串扰，fired_now 门控杜绝告警轰炸"
 
-### 12.3 后续提升方向
+### 13.3 后续提升方向
 
 | 方向 | 具体行动 | 难度 | 状态 |
 |------|---------|------|------|
@@ -1884,5 +2011,5 @@ ev = alarm_manager.update(key, violated, ts, severity=..., score=..., value=...)
 
 ---
 
-> 📝 **文档版本**: v1.3 | **最后更新**: 2026-12-11
+> 📝 **文档版本**: v1.4 | **最后更新**: 2026-12-11
 > **配套仓库**: https://github.com/liucm668/vehicle-health-monitor

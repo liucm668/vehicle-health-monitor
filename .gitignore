@@ -38,5 +38,6 @@ data/_test_output/
 coverage.xml
 htmlcov/
 .pytest_cache/
+pytest-cache-files-*/
 .mypy_cache/
 .ruff_cache/

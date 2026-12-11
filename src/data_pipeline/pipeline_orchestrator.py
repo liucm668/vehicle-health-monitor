@@ -64,6 +64,8 @@ class PipelineOrchestrator:
         self._anomaly_stats = {"evaluated": 0, "warnings": 0, "criticals": 0}
         # v1.1: 报警生命周期（去抖/升级/恢复/冷却），可选；None 时保持旧版逐帧告警
         self._alarm_manager: AlarmManager | None = None
+        # v1.1-②: 热失控前兆规则组标记（规则本身挂在 rule_engine 上）
+        self._thermal_enabled = False
 
     def enable_anomaly_detection(
         self,
@@ -131,6 +133,26 @@ class PipelineOrchestrator:
             ),
             policies=policies,
         )
+
+    def enable_thermal_protection(self) -> None:
+        """启用热失控前兆规则组 (v1.1-②): dT/dt温升 + 电压骤降 + 绝缘趋势 + 复合判定
+
+        GB 38031 热失控报警场景的四条规则（详见 anomaly_detection.thermal_rules）。
+        未调用 enable_anomaly_detection() 时自动先启用（BMS 标准规则组）。
+        规则追加进同一个 RuleEngine，与 enable_alarm_lifecycle() 可叠加——
+        复合规则 thermal_runaway_precursor 触发即 critical（score>=0.6）。
+        """
+        from anomaly_detection.thermal_rules import default_thermal_rules
+
+        if self._rule_engine is None:
+            self.enable_anomaly_detection()
+        rule_engine = self._rule_engine
+        if rule_engine is None:
+            # enable_anomaly_detection() 必然完成赋值，这里只做 mypy 类型收窄兜底
+            return
+        for rule in default_thermal_rules():
+            rule_engine.add_rule(rule)
+        self._thermal_enabled = True
 
     def start(self) -> None:
         """启动管道: 开启broker、store、注册订阅"""
@@ -337,6 +359,8 @@ class PipelineOrchestrator:
             if self._alarm_manager is not None:
                 anomaly_stats["alarm_lifecycle"] = self._alarm_manager.stats
                 anomaly_stats["active_alarms"] = len(self._alarm_manager.active_alarms)
+            if self._thermal_enabled:
+                anomaly_stats["thermal_protection"] = True
             result["anomaly_detection"] = anomaly_stats
         return result
 

@@ -318,9 +318,14 @@ class RuleEngine:
         return results
 
     def reset(self) -> None:
-        """重置有状态规则（如RateOfChangeRule的历史值）"""
+        """重置有状态规则（如RateOfChangeRule的历史值）
+
+        v1.1-②: 改为鸭子类型识别——任何实现 reset() 的规则都会被重置
+        （PlungeRule/TrendRule/CompositeRule）。旧规则中只有
+        RateOfChangeRule 有 reset()，行为与之前完全一致。
+        """
         for rule in self._rules:
-            if isinstance(rule, RateOfChangeRule):
+            if hasattr(rule, "reset"):
                 rule.reset()
 
     @property
