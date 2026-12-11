@@ -22,7 +22,8 @@
 - [第十二章 热失控前兆预警规则组：把 GB 38031 前兆链做成可组合的规则](#第十二章-热失控前兆预警规则组把-gb-38031-前兆链做成可组合的规则)
 - [第十三章 SOH 健康度评估：给电池算一个"还能用几年"的分数](#第十三章-soh-健康度评估给电池算一个还能用几年的分数)
 - [第十四章 SOC 荷电状态估计：把库仑计数和电压观测两路独立信息用扩展卡尔曼滤波融合起来](#第十四章-soc-荷电状态估计把库仑计数和电压观测两路独立信息用扩展卡尔曼滤波融合起来)
-- [第十五章 工程能力总结](#第十五章-工程能力总结)
+- [第十五章 实时车端监控链路：从 DBC 编码到控制台看板](#第十五章-实时车端监控链路从-dbc-编码到控制台看板)
+- [第十六章 工程能力总结](#第十六章-工程能力总结)
 
 ---
 
@@ -2343,7 +2344,166 @@ A: 靠 OCV 观测的"重锚定"。每次静置（小电流、极化消退）拿�
 
 ---
 
-## 第十五章 工程能力总结
+## 第十五章 实时车端监控链路：从 DBC 编码到控制台看板
+
+> v1.1-⑤ 新增。前面十四章都在「离线」世界里打转——解析录好的帧、跑模拟数据、
+> 做单元测试。这一章把链路接成「实时」：一个虚拟 BMS 节点按 DBC 把物理值编码
+> 成 CAN 帧发上总线，编排器解码、估计、告警，控制台看板实时刷新。
+
+### 15.1 为什么需要自己的编码器
+
+仓库里早就有 `DBCParser.physical_to_raw()`，但它有个隐蔽的截断偏差：
+
+```python
+# dbc_parser.py L43
+def physical_to_raw(self, phys: float) -> int:
+    return int((phys - self.offset) / self.factor)   # int() 向零截断！
+```
+
+`MaxAllowCellVoltage = 4.2V`，factor=0.001 → `(4.2-0)/0.001 = 4199.999...` →
+`int()` 截断成 **4199** 而非 4200。解码回来 `4199*0.001 = 4.199V`，差 1mV。
+单看无所谓，但编码器是给「虚拟 BMS 发帧」用的——发出去的帧再被自己的解码器
+读回来，值对不上，测试里 `assertAlmostEqual(4.2, 4.199, places=3)` 就挂了。
+
+**修法**：新写 `DBCEncoder`，用 `round()` 而非 `int()`：
+
+```python
+# dbc_encoder.py
+raw = round((value - sig.offset) / sig.factor)
+```
+
+`round(4199.999) = 4200`，精确。这不是「重新实现一遍 physical_to_raw」，
+而是**编码路径的语义修正**——解码路径（raw→physical）不受影响，因为
+`raw * factor + offset` 本来就是精确的浮点乘法。
+
+### 15.2 DBCEncoder：物理值 → CAN 帧位打包
+
+```python
+class DBCEncoder:
+    def __init__(self, parser: DBCParser) -> None: ...
+    def encode(self, message_name: str, values: dict[str, float],
+               strict: bool = True) -> EncodedFrame: ...
+    def encode_message(self, msg: MessageDef, values: dict[str, float],
+                       strict: bool = True) -> EncodedFrame: ...
+```
+
+核心是 `_pack_signals()`：把每个信号的 raw 值按 Motorola 位序塞进 DLC 字节数组。
+
+**Motorola 位序的单一真相来源**：编码器和解码器必须用同一套位映射，否则
+「编进去的值解不出来」。解码器 `CANDecoder._motorola_bit_positions(start_bit,
+bit_length)` 已经实现了 Motorola 位序的 LE 位编号递推：
+
+```python
+pos = start_bit
+for _ in range(bit_length):
+    positions.append(pos)
+    pos = pos + 15 if pos % 8 == 0 else pos - 1   # 字节边界跳跃
+```
+
+编码器**直接复用**这个静态方法（`CANDecoder._motorola_bit_positions`），
+而不是自己再写一遍。这是「单一真相来源」原则——位映射逻辑只有一份，
+编解码天然一致。
+
+`strict=True`（默认）时，值超出 `[minimum, maximum]` 范围会抛 `ValueError`；
+`strict=False` 则钳位到边界。VirtualBms 用 `strict=False`，因为故障注入
+（如 `cell_overvolt` 把 MaxCellVoltage 拉到 4.35V）故意越界。
+
+### 15.3 VirtualBms：虚拟 BMS 节点
+
+```python
+class VirtualBms:
+    def __init__(self, dbc_path=None, scenario="drive", realtime=True,
+                 cycle_sec=0.1, duration=None, seed=None,
+                 fault_after=None, fault_type=None) -> None: ...
+    def stream(self) -> Generator[CANFrame, None, None]: ...
+    def inject_fault(self, fault_type: str) -> None: ...
+```
+
+**场景状态机**：`drive`（行驶，PackCurrent 负=放电）、`charge`（充电，正）、
+`idle`（静置，≈0）、`mixed`（周期切换）。每个场景是一组 `(signal_name,
+target_value)` 的渐变目标，`_update_pack_state()` 用指数平滑逼近：
+
+```python
+self._pack_current += (target - self._pack_current) * 0.3
+```
+
+**负电流=放电约定**：BMS DBC 里 `PackCurrent` 的 offset=-1600、factor=0.05，
+物理值 0A 对应 raw=32000。放电时物理值为负（如 -60A），raw=2000。
+早期版本误把 pack_current 钳成 `max(0.0, ...)`，导致 drive 场景电流全为 0——
+这是 DBC 约定理解错误，不是代码 bug。
+
+**故障注入**：`fault_after` 指定「虚拟秒」（= `frames * cycle_sec`），到时刻
+后 `_apply_fault()` 修改对应信号的目标值：
+- `thermal_runaway`：BatteryTemp 升率 ≥1.5°C/s + MaxCellVoltage/MinCellVoltage 压差拉大 → 经管道触发 `thermal_runaway_precursor` critical 告警
+- `cell_overvolt`：MaxCellVoltage → 4.35V（超 4.2V 阈值）
+- `degradation`：InsulationResistance → ~800kΩ + BatteryCycleCount → 1800
+- `sensor_fault`：SOC_Display 偏 +15% → EKF 独立校验 → `soc_disagreement` 告警
+
+**realtime=False 虚拟时钟**：`stream()` 不睡墙钟，timestamp 按 `cycle_sec`
+精确步进。配合 `seed` 参数，同 seed 同场景产出的帧字节序列**完全一致**——
+这是测试可复现性的基石。`test_virtual_bms.py` 里
+`test_same_seed_reproducible` 就断言两次 run 的帧 bytes 全等。
+
+**OCV 内联副本**：VirtualBms 内部有一份 OCV-SOC 曲线（11 个锚点），与
+`soc_estimator.OCV_SOC_CURVE` 逐点一致。`test_virtual_bms.py` 的
+`test_dbc_curve_sync` 断言两者相等——防止将来改了一处忘了另一处。
+
+### 15.4 live_monitor.py：控制台实时看板
+
+```python
+@dataclass
+class MonitorState:
+    vehicle_id: str
+    signals: dict[str, float]
+    soc: dict | None          # SocEstimate 快照
+    soh: dict | None          # SoHEstimate 快照
+    alerts: deque[dict]       # maxlen=8 滚动窗
+    frames: int; decoded: int
+    alerts_warn: int; alerts_crit: int
+    soc_updates: int; soh_updates: int
+    ...
+
+def render_dashboard(state: MonitorState, width: int = 100,
+                     use_color: bool = True) -> str: ...
+```
+
+**render_dashboard 是纯函数**：输入 MonitorState，输出字符串。不碰 I/O、
+不碰全局状态——这让它可以被单元测试直接断言（`test_render_dashboard` 检查
+输出含 SOC 值、SOH grade、告警文本；`use_color=False` 时无 ANSI 转义）。
+
+**4 主题订阅**：`build_pipeline()` 里 orchestrator.start() 后，额外订阅
+`vehicle/{vid}/can/decoded`、`/soc`、`/soh`、`/alert` 四个主题，回调更新
+MonitorState。orchestrator 内部的 `_on_alert_message` 也订阅了 `/alert`
+（用于 store 落库），两者不冲突——InProcessBroker 支持多订阅者。
+
+**非 TTY 降级**：`sys.stdout.isatty()` 为 False（管道/重定向）时，不画
+ANSI 看板，改为每 tick 打一行 `frames=N decoded=M soc=X.X% alerts=W/C`。
+这让 `--quiet` 和 CI 日志都可读。
+
+**SIGINT 优雅退出**：注册 signal handler，设 `state.running = False`，
+主循环检测到后 break，最后打印汇总（总帧数、告警计数、SOC/SOH 终值）。
+
+### 15.5 冒烟实录
+
+```
+$ python scripts/live_monitor.py --source virtual --scenario drive \
+    --no-realtime --duration 55 --seed 42 --fault-after 30 --fault-type sensor_fault
+```
+
+225 帧 / 55.0s 虚拟时长。t=30s 注入 sensor_fault 后，SOC_Display 偏 +15%，
+EKF 独立校验发现偏差 >10% 连续 5 帧 → 发布 `soc_disagreement` 告警 →
+看板告警区滚动显示 `⚠️ soc_disagreement: SOC_Display=98.0% vs EKF=83.3%`。
+
+### 15.6 边界：虚拟数据 ≠ 实车
+
+VirtualBms 是**演示和测试工具**，不是实车 BMS 的替代品。它的帧是按 DBC
+编码的「理想信号」，没有真实总线的仲裁延迟、位错误、电磁干扰。
+`--source real` 路径（python-can 接真实 USB-CAN 适配器）才是实车，
+但需要硬件（见第十六章硬件清单）。
+
+---
+
+## 第十六章 工程能力总结
 
 ### 15.1 项目技术栈一览
 
@@ -2414,5 +2574,5 @@ A: 靠 OCV 观测的"重锚定"。每次静置（小电流、极化消退）拿�
 
 ---
 
-> 📝 **文档版本**: v1.6 | **最后更新**: 2026-12-11
+> 📝 **文档版本**: v1.7 | **最后更新**: 2026-12-11
 > **配套仓库**: https://github.com/liucm668/vehicle-health-monitor
