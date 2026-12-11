@@ -4,6 +4,7 @@
 """
 
 from .can_decoder import CANDecoder
+from .dbc_encoder import DBCEncoder, EncodedFrame
 from .dbc_parser import DBCParser
 
-__all__ = ["DBCParser", "CANDecoder"]
+__all__ = ["DBCParser", "CANDecoder", "DBCEncoder", "EncodedFrame"]

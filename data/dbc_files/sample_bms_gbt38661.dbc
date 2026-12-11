@@ -109,7 +109,7 @@ BO_ 2566850292 BMS_STOP_CHARGE_01: 8 BMS
 
 BO_ 2566850390 CHARGER_STATUS_01: 8 CHARGER
  SG_ ChargerOutputVoltage : 7|16@0+ (0.1,0) [0|6553.5] "V" BMS
- SG_ ChargerOutputCurrent : 23|16@0+ (0.1,-800) [-800|2476.7] "A" BMS
+ SG_ ChargerOutputCurrent : 23|16@0+ (0.1,-800) [-800|5753.5] "A" BMS
  SG_ ChargeMode : 39|8@0+ (1,0) [0|255] "" BMS
 
 
