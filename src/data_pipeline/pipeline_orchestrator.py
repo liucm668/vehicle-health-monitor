@@ -25,6 +25,7 @@ from .time_series_store import TimeSeriesStore
 if TYPE_CHECKING:  # pragma: no cover
     # 仅供类型注解使用；运行时在 enable_anomaly_detection() 内部惰性 import，
     # 以免本模块硬依赖 scikit-learn
+    from anomaly_detection.alarm_manager import AlarmManager
     from anomaly_detection.anomaly_scorer import AnomalyScorer
     from anomaly_detection.feature_engine import SlidingWindowFeatureEngine
     from anomaly_detection.rule_engine import RuleEngine
@@ -61,6 +62,8 @@ class PipelineOrchestrator:
         self._scorer: AnomalyScorer | None = None
         self._anomaly_enabled = False
         self._anomaly_stats = {"evaluated": 0, "warnings": 0, "criticals": 0}
+        # v1.1: 报警生命周期（去抖/升级/恢复/冷却），可选；None 时保持旧版逐帧告警
+        self._alarm_manager: AlarmManager | None = None
 
     def enable_anomaly_detection(
         self,
@@ -97,6 +100,37 @@ class PipelineOrchestrator:
         self._scorer = scorer or AnomalyScorer(rule_weight=0.6, ml_weight=0.4)
         self._anomaly_enabled = True
         self._anomaly_stats = {"evaluated": 0, "warnings": 0, "criticals": 0}
+
+    def enable_alarm_lifecycle(
+        self,
+        confirm_frames: int = 3,
+        clear_frames: int = 3,
+        cooldown_sec: float = 30.0,
+        policies: dict[str, Any] | None = None,
+    ) -> None:
+        """启用报警生命周期管理 (v1.1): 去抖触发、严重级升级、恢复确认、冷却抑制
+
+        需与 enable_anomaly_detection() 配合使用；不启用时保持旧版逐帧告警行为。
+        启用后告警记录带 alarm_id/status/clear_time：triggered → status='active'
+        落库，cleared → 同一条记录闭环为 'cleared'，escalated → 原位更新 severity，
+        一个报警回合只有一条记录，不再逐帧轰炸。
+
+        Args:
+            confirm_frames: 去抖窗口，连续 N 帧越限才确认报警
+            clear_frames: 连续 M 帧正常才确认恢复
+            cooldown_sec: 恢复后的冷却期（秒），期内再次越限不重复触发
+            policies: 按信号覆盖策略 {"BatteryTemp": AlarmPolicy(confirm_frames=5)}
+        """
+        from anomaly_detection.alarm_manager import AlarmManager, AlarmPolicy
+
+        self._alarm_manager = AlarmManager(
+            default_policy=AlarmPolicy(
+                confirm_frames=confirm_frames,
+                clear_frames=clear_frames,
+                cooldown_sec=cooldown_sec,
+            ),
+            policies=policies,
+        )
 
     def start(self) -> None:
         """启动管道: 开启broker、store、注册订阅"""
@@ -205,11 +239,53 @@ class PipelineOrchestrator:
         # Fuse scores (ML score=None for now, can be added later)
         fused = scorer.fuse(signal_name, timestamp, rule_results, ml_score=None)
 
+        severity = fused.alert_level.value  # "normal" / "warning" / "critical"
         if fused.is_anomalous:
-            severity = fused.alert_level.value  # "warning" or "critical"
+            # 帧级计数保持旧语义，不受生命周期开关影响
             self._anomaly_stats[f"{severity}s"] = self._anomaly_stats.get(f"{severity}s", 0) + 1
 
-            # Write alert to store via MQTT
+        if self._alarm_manager is not None:
+            # v1.1 生命周期模式：状态机决定何时发什么事件（去抖/升级/恢复/冷却）
+            ev = self._alarm_manager.update(
+                key=signal_name,
+                violated=fused.is_anomalous,
+                timestamp=timestamp,
+                severity=severity,
+                score=fused.final_score,
+                reason="; ".join(fused.reasons) if fused.is_anomalous else "",
+                value=value,
+            )
+            if ev is None:
+                return
+            details: dict[str, Any]
+            if ev.event == "cleared":
+                details = {
+                    "signal": signal_name,
+                    "duration_sec": ev.details.get("duration_sec"),
+                    "violation_frames": ev.details.get("violation_frames"),
+                    "peak_score": ev.details.get("peak_score"),
+                }
+            else:
+                details = {
+                    "signal": signal_name,
+                    "score": fused.final_score,
+                    "reasons": fused.reasons if fused.is_anomalous else [],
+                    "value": value,
+                }
+                if ev.event == "escalated":
+                    details["escalated_from"] = ev.details.get("from")
+            self.publisher.publish_alert(
+                alert_type=f"anomaly_{signal_name}",
+                details=details,
+                severity=ev.severity,
+                timestamp=timestamp,
+                alarm_id=ev.alarm_id,
+                lifecycle=ev.event,
+            )
+            return
+
+        if fused.is_anomalous:
+            # 旧版模式: 每个越限帧都单独落一条告警（无去抖/闭环）
             self.publisher.publish_alert(
                 alert_type=f"anomaly_{signal_name}",
                 details={
@@ -222,14 +298,28 @@ class PipelineOrchestrator:
             )
 
     def _on_alert_message(self, msg: MqttMessage) -> None:
-        """MQTT回调: 将告警写入时序存储"""
+        """MQTT回调: 将告警写入时序存储 (v1.1: 按 lifecycle 事件分派)"""
         payload = msg.payload
+        ts = payload.get("timestamp", time.time())
+        alarm_id = payload.get("alarm_id")
+        lifecycle = payload.get("lifecycle", "instant")
+
+        if lifecycle == "cleared" and alarm_id:
+            # 恢复闭环: 把 triggered 落库的那条记录置为 cleared，而不是再插一条新告警
+            self.store.clear_alert(alarm_id, clear_time=ts)
+            return
+        if lifecycle == "escalated" and alarm_id:
+            # 升级: 原位更新 severity，不产生新记录
+            self.store.update_alert_severity(alarm_id, payload.get("severity", "warning"))
+            return
         self.store.insert_alert(
-            timestamp=payload.get("timestamp", time.time()),
+            timestamp=ts,
             vehicle_id=payload.get("vehicle_id", self.vehicle_id),
             alert_type=payload.get("alert_type", "unknown"),
             severity=payload.get("severity", "warning"),
             details=payload.get("details", {}),
+            alarm_id=alarm_id,
+            status="active" if lifecycle == "triggered" and alarm_id else "instant",
         )
 
     @property
@@ -243,7 +333,11 @@ class PipelineOrchestrator:
             "broker": self.broker.stats,
         }
         if self._anomaly_enabled:
-            result["anomaly_detection"] = dict(self._anomaly_stats)
+            anomaly_stats: dict[str, Any] = dict(self._anomaly_stats)
+            if self._alarm_manager is not None:
+                anomaly_stats["alarm_lifecycle"] = self._alarm_manager.stats
+                anomaly_stats["active_alarms"] = len(self._alarm_manager.active_alarms)
+            result["anomaly_detection"] = anomaly_stats
         return result
 
     def __enter__(self):

@@ -20,6 +20,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+from .time_series_store import ensure_alerts_schema
+
 
 class DataQueryAPI:
     """时序数据查询接口
@@ -35,6 +37,9 @@ class DataQueryAPI:
     def open(self) -> None:
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        # Dashboard 可能打开 v1.1 之前建的老库文件，同样补齐生命周期列；
+        # 全新空库没有 alerts 表时为无害 no-op
+        ensure_alerts_schema(self._conn)
 
     def close(self) -> None:
         if self._conn:
@@ -100,9 +105,14 @@ class DataQueryAPI:
         vehicle_id: str | None = None,
         severity: str | None = None,
         alert_type: str | None = None,
+        status: str | None = None,
         limit: int = 1000,
     ) -> list[dict]:
-        """查询告警数据"""
+        """查询告警数据
+
+        Args:
+            status: v1.1 生命周期状态过滤，"active"/"cleared"/"instant"；None 不过滤
+        """
         if self._conn is None:
             raise RuntimeError("Call open() before querying")
 
@@ -124,10 +134,14 @@ class DataQueryAPI:
         if alert_type is not None:
             conditions.append("alert_type = ?")
             params.append(alert_type)
+        if status is not None:
+            conditions.append("status = ?")
+            params.append(status)
 
         where_clause = " AND ".join(conditions) if conditions else "1=1"
         sql = f"""
-            SELECT timestamp, vehicle_id, alert_type, severity, details
+            SELECT timestamp, vehicle_id, alert_type, severity, details,
+                   alarm_id, status, clear_time
             FROM alerts
             WHERE {where_clause}
             ORDER BY timestamp DESC
@@ -145,6 +159,10 @@ class DataQueryAPI:
                 pass
             results.append(d)
         return results
+
+    def get_active_alerts(self, vehicle_id: str | None = None, limit: int = 200) -> list[dict]:
+        """当前活跃告警（v1.1 生命周期）：已触发且尚未恢复闭环的报警"""
+        return self.query_alerts(vehicle_id=vehicle_id, status="active", limit=limit)
 
     def get_signal_summary(
         self,

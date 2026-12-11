@@ -71,7 +71,10 @@ if auto_refresh:
 
 # ─── Main Content ─────────────────────────────────────────────
 st.title("🚗 车辆健康监控平台")
-st.caption("CAN总线数据采集 · 时序存储 · AI异常检测 · 实时可视化 | Vehicle Health Monitor v0.3")
+st.caption(
+    "CAN总线数据采集 · 时序存储 · AI异常检测 · 报警生命周期 · 实时可视化 "
+    "| Vehicle Health Monitor v1.1"
+)
 
 # Initialize query API
 try:
@@ -259,6 +262,36 @@ if all_alerts:
 else:
     st.success("✅ 暂无异常告警 — 所有检测通过")
 
+# ─── v1.1: Active Alarms (报警生命周期) ───────────────────────
+st.subheader("🔥 活跃报警（未恢复）")
+
+# query_alerts 已返回 status/alarm_id/clear_time（v1.1 schema），直接本地过滤，
+# 不再多查一次库
+active_alerts = [a for a in all_alerts if a.get("status") == "active"]
+if active_alerts:
+    now_ts = time.time()
+    st.error(f"{len(active_alerts)} 条报警进行中 — 已通过去抖确认触发且尚未恢复")
+    for alert in active_alerts:
+        severity = alert.get("severity", "warning")
+        css_class = (
+            f"alert-{severity}" if severity in ("critical", "warning", "info") else "alert-info"
+        )
+        icon = {"critical": "🔴", "warning": "🟡", "info": "🔵"}.get(severity, "⚪")
+        elapsed = max(0.0, now_ts - alert["timestamp"])
+        details = alert.get("details")
+        details = details if isinstance(details, dict) else {}
+        reasons = details.get("reasons") or []
+        extra = f"score={details['score']}" if details.get("score") is not None else ""
+        if reasons:
+            extra += f" | {'; '.join(str(r) for r in reasons[:2])}"
+        st.markdown(
+            f'<div class="{css_class}">{icon} <b>{alert["alert_type"]}</b> ({severity}) '
+            f"· 已持续 {elapsed:.0f}s · {extra}</div>",
+            unsafe_allow_html=True,
+        )
+else:
+    st.success("✅ 无活跃报警 — 所有触发的报警均已恢复，或尚未触发")
+
 # ─── Alerts Detail Panel ──────────────────────────────────────
 st.subheader("🚨 告警详情 (最近20条)")
 
@@ -284,9 +317,20 @@ if recent_alerts:
         else:
             detail_str = str(details)
 
+        # v1.1: 生命周期状态徽标（instant = 旧版逐帧告警，无徽标）
+        status = alert.get("status", "instant")
+        if status == "active":
+            badge = " 🔥活跃"
+        elif status == "cleared":
+            clear_time = alert.get("clear_time")
+            dur = f"{clear_time - alert['timestamp']:.0f}s" if clear_time else "?"
+            badge = f" ✅已恢复(持续{dur})"
+        else:
+            badge = ""
+
         st.markdown(
             f'<div class="{css_class}">{icon} <b>[{ts_str}]</b> '
-            f'{alert["alert_type"]} ({severity}): {detail_str}</div>',
+            f'{alert["alert_type"]} ({severity}){badge}: {detail_str}</div>',
             unsafe_allow_html=True,
         )
 else:
@@ -322,10 +366,10 @@ with col2:
 # ─── Footer ───────────────────────────────────────────────────
 st.divider()
 st.caption(
-    "🛠️ Vehicle Health Monitor P4 | "
+    "🛠️ Vehicle Health Monitor v1.1 | "
     f"数据库: {db_path} | "
     f"可用信号: {len(signal_options)} | "
-    "CAN解析 + 数据管道 + AI异常检测 | Powered by SQLite + Streamlit"
+    "CAN解析 + 数据管道 + AI异常检测 + 报警生命周期 | Powered by SQLite + Streamlit"
 )
 
 api.close()

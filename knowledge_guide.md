@@ -18,7 +18,8 @@
 - [第八章 P5 UDS诊断协议](#第八章-p5-uds诊断协议)
 - [第九章 P6 实车与云端对接](#第九章-p6-实车与云端对接)
 - [第十章 UDS over CAN：把诊断协议搬上总线](#第十章-uds-over-can把诊断协议搬上总线iso-15765-2)
-- [第十一章 工程能力总结](#第十一章-工程能力总结)
+- [第十一章 报警生命周期：把逐帧告警驯成一条有始有终的记录](#第十一章-报警生命周期把逐帧告警驯成一条有始有终的记录)
+- [第十二章 工程能力总结](#第十二章-工程能力总结)
 
 ---
 
@@ -1646,9 +1647,195 @@ while response is None:
 
 ---
 
-## 第十一章 工程能力总结
+## 第十一章 报警生命周期：把逐帧告警驯成一条有始有终的记录
 
-### 11.1 项目技术栈一览
+> 本章对应 `src/anomaly_detection/alarm_manager.py` + `src/data_pipeline/time_series_store.py` 的生命周期列 + `dashboard/app.py` 活跃报警面板，共 31 个新用例（`tests/test_alarm_manager.py`），演示脚本 `scripts/alarm_lifecycle_demo.py`（纯逻辑零依赖，秒级跑完）。
+
+### 11.1 为什么逐帧告警是场灾难
+
+第六章的异常检测是**帧级判定**：每帧进来 → 规则引擎打分 → 分数越线就发一条告警。逻辑上没毛病，但落到存储和值班体验上是灾难。
+
+BMS 每 100ms 上报一帧 `BMS_VOLTAGE_01`。假设电芯过压持续了 10 秒：
+
+| 问题 | 逐帧告警的表现 |
+|------|--------------|
+| **告警风暴** | 100 条几乎相同的记录落库，值班人打开看板被同一件事刷屏 |
+| **没有终点** | 没有任何一条记录告诉你「电压什么时候恢复正常的」 |
+| **没有时长** | 想回答「这次报警持续了多久」，只能人工对首尾两条的时间戳 |
+| **抖动刷屏** | 值在阈值附近来回抖时，告警-恢复-告警交替，刷得更凶 |
+
+监控系统真正想要的是**一次报警 = 一条有始有终的记录**：何时触发、何时恢复、持续多久、最高烧到几级。这就是报警生命周期（alarm lifecycle），也是商用监控系统（Zabbix/Prometheus Alertmanager）的标配语义。
+
+### 11.2 五状态状态机
+
+`AlarmManager` 为每个信号 key 维护一条独立通道，通道在五个状态间迁移：
+
+```
+                    violated 连续 ≥ confirm_frames
+      ┌──────────────────────────────────────────▶┐
+      │                                           │
+   NORMAL ◀── 冷却到期+normal ── COOLDOWN ◀── cleared 事件
+      ▲                            ▲   │
+      │ normal                     │   │ violated（冷却期内）
+      │                            │   ▼
+   PENDING ◀────────────────────┐  │  抑制(suppressed)
+      │ violated 连续<confirm    │  │
+      └──────────────────────────┘  │
+                                    │
+   ACTIVE ── normal 连续 < clear_frames ──▶ RECOVERING
+      ▲  │                                    │
+      │  └── violated（severity更高→escalated）│
+      └─────────── violated（打断恢复）────────┘
+```
+
+迁移表（`update()` 的完整语义）：
+
+| 当前状态 | 输入 | 条件 | 下一状态 | 事件 |
+|---------|------|------|---------|------|
+| NORMAL / PENDING | violated | 连击 < confirm_frames | PENDING | 无（去抖中） |
+| NORMAL / PENDING | violated | 连击 ≥ confirm 且 ts < 冷却到期 | PENDING | 无（suppressed+1，同一轮只记一次） |
+| NORMAL / PENDING | violated | 连击 ≥ confirm 且冷却已过 | ACTIVE | **triggered** |
+| ACTIVE / RECOVERING | violated | severity 更高 | ACTIVE | **escalated** |
+| ACTIVE / RECOVERING | violated | severity 同级或更低 | ACTIVE | 无（刷新 last_ts/violation_frames/peak_score） |
+| ACTIVE / RECOVERING | normal | 连击 < clear_frames | RECOVERING | 无 |
+| ACTIVE / RECOVERING | normal | 连击 ≥ clear_frames | COOLDOWN | **cleared** |
+| COOLDOWN | normal | ts ≥ 冷却到期 | NORMAL | 无 |
+| 任意 | normal | — | — | deferred 抑制标记复位 |
+
+`update()` 的返回值就是事件：`AlarmEvent | None`——**None 不代表没观测，代表「这一刻不值得打扰你」**。
+
+### 11.3 去抖：confirm_frames 连续帧才算事
+
+单帧越限不能报警。CAN 总线有位错误、传感器有毛刺、量化边界会抖一下。默认 `confirm_frames=3`：以 100ms 帧率算，异常必须持续 300ms 才触发。
+
+关键的细节是**连击会被一帧正常打断**：
+
+```python
+feed(mgr, [True, True, False, True, True])   # confirm_frames=3
+# → 没有任何事件：两串 2 连击都不到 3，中间那帧 normal 把 viol_streak 清零
+```
+
+权衡很直白：confirm 太大 → 真报警迟到；太小 → 毛刺漏进来。默认 3 帧是「延迟可感知上限（300ms）内最能滤毛刺」的折中，且可以按信号覆盖（见 11.8 的 policies）。
+
+### 11.4 恢复闭环：clear_frames 连续正常帧才写终点
+
+报警触发后进入 ACTIVE。值回到正常范围**一帧不算恢复**——可能只是抖动间隙。连续 `clear_frames` 帧正常才发 **cleared** 事件，携带这次报警的完整档案：
+
+```python
+cleared.details = {
+    "duration_sec": 0.6,        # last_ts - trigger_ts，这次报警活了多久
+    "violation_frames": 2,      # 期间总共越限几帧
+    "peak_score": 0.8,          # 烧到过的最高分
+    "clear_frames": 3,
+}
+```
+
+恢复中途再越限会**打断恢复**：norm_streak 清零、状态回 ACTIVE，不产生任何事件——从外面看这次报警从未恢复过，最终 cleared 的 `violation_frames` 把打断前那次也计入（测试 `test_recovery_interrupted_resets_norm_streak`：`V,N,N,V,N,N,N` 只产生 triggered+cleared 各一条，violation_frames=2）。
+
+### 11.5 冷却期：抑制但不丢失
+
+cleared 之后通道进入 COOLDOWN，持续 `cooldown_sec`（默认 30s）。冷却期内同一信号再越限，**不触发新报警**，只做两件事：
+
+1. `stats["suppressed"] += 1`——事件被压制了，但压制本身被计数，看板/统计可见，不是静默丢弃；
+2. `deferred = True`——同一轮冷却期内的后续越限帧**不重复计数**，一轮只记一次抑制。
+
+一帧正常会把 deferred 复位，所以同一冷却期内「越限→正常→又越限」会计 2 次抑制（`test_deferred_reset_allows_second_suppression`）。冷却到期后的第一帧越限立刻重新触发——这就是防抖动刷屏的完整机制：**报警可以有始有终地重复出现，但绝不在阈值边上高频横跳**。
+
+边界语义：`ts >= cooldown_until` 即可触发（等号含在内），冷却为 0 时 cleared 后下一帧越限立即重触发。
+
+### 11.6 严重级只升不降
+
+`SEVERITY_ORDER = {"info": 0, "warning": 1, "critical": 2}`。ACTIVE 期间来了更高 rank 的帧 → 发 **escalated** 事件（`details: {"from": "warning", "to": "critical"}`），数据库**原地 UPDATE** 那一行的 severity，不插新行。
+
+来了**更低** rank 的帧 → 忽略。报警保持它烧到过的最高级，cleared 时也带最高级。理由：一次报警的严重性应该回答「这件事最坏到什么程度」，warning→critical→warning 的降级序列对值班人只是噪音；真要表达「在缓解」，看 peak_score 和后续帧就够了。
+
+`AlarmPolicy(severity="critical")` 可以强制某信号的报警级别（比如绝缘电阻越限直接顶格），此时事件 severity 用策略值覆盖帧评分值。
+
+### 11.7 数据库：alerts 表加三列，旧库原地迁移
+
+```sql
+CREATE TABLE alerts (
+    ...原六列不动...
+    alarm_id   TEXT,                   -- "MaxCellVoltage@1000.100000"，triggered/cleared 配对用
+    status     TEXT DEFAULT 'instant', -- instant(旧行为) / active(进行中) / cleared(已闭环)
+    clear_time REAL                    -- 恢复时刻，闭环时回填
+);
+CREATE INDEX idx_alerts_status ON alerts(status);
+CREATE INDEX idx_alerts_alarm  ON alerts(alarm_id);
+```
+
+三个设计点：
+
+- **`alarm_id = f"{key}@{trigger_ts:.6f}"`**：不用 UUID——可排序、可读、可复现（同样的输入必然生成同样的 ID），triggered 插入和 cleared 闭环靠它精确配对；
+- **旧库迁移 `ensure_alerts_schema(conn)`**：`PRAGMA table_info` 查现有列 → 缺哪列 `ALTER TABLE ADD COLUMN` 补哪列。SQLite 的带默认值 ADD COLUMN 不重写表，线上库零停机升级；旧行自动 `status='instant'`。函数幂等，表不存在时直接 no-op（`open()` 和 `QueryAPI.open()` 都调它，谁先打开谁迁移）；
+- **闭环是 UPDATE 不是 INSERT**：`clear_alert(alarm_id, clear_time)` 把 `status='active'` 的那行改成 `'cleared'` 并回填时间。一次报警从头到尾**恒为一行**，`COUNT(*)` 就是事件数而不是帧数。
+
+`QueryAPI.query_alerts(status=...)` 加状态过滤，`get_active_alerts()` 是 `status="active"` 的快捷方式——dashboard 的活跃报警面板就靠它。
+
+### 11.8 管道接线：一个开关，默认旧行为
+
+`PipelineOrchestrator` 的接线遵循**向后兼容第一**：
+
+```python
+pipeline.enable_anomaly_detection()          # 帧级检测，和以前一样
+pipeline.enable_alarm_lifecycle(             # 新增开关，不调 = 行为一字不变
+    confirm_frames=2, clear_frames=2, cooldown_sec=0.0,
+    policies={"InsulationResistance": AlarmPolicy(confirm_frames=1, severity="critical")},
+)
+```
+
+事件流（`_run_anomaly_detection` → MQTT → `_on_alert_message` → store）：
+
+```
+fused = scorer.fuse(...)                          # 帧级评分，不变
+ev = alarm_manager.update(key, violated, ts, severity=..., score=..., value=...)
+  ├─ None        → return（去抖/抑制中，什么都不发）
+  ├─ triggered   → publish_alert(lifecycle="triggered", alarm_id=..., timestamp=ts)
+  │                 → insert_alert(status="active")
+  ├─ escalated   → publish_alert(lifecycle="escalated", ...)
+  │                 → update_alert_severity(alarm_id, sev)   # 原地 UPDATE
+  └─ cleared     → publish_alert(lifecycle="cleared", ...)
+                    → clear_alert(alarm_id, clear_time=ts)   # 闭环 UPDATE
+```
+
+两个容易踩的细节：
+
+1. **cleared 必须带观测时间戳**（`timestamp=ts` 而不是落库时刻）——MQTT 派发是异步的，用 `time.time()` 会把闭环时长算上排队延迟；
+2. **帧级计数器保持旧语义**：`stats["anomaly_detection"]` 里的 warnings/criticals 仍按帧计数（4 帧越限就是 4），生命周期计数在 `alarm_lifecycle` 子字典里（triggered/escalated/cleared/suppressed 各 1）。两套数字回答两个问题：「检测器看到了多少异常帧」和「实际发生了多少起报警」。
+
+### 11.9 看板：活跃报警置顶
+
+`dashboard/app.py` 在告警历史上方加「🔥 活跃报警（未恢复）」面板：复用已查询的 `all_alerts` 本地过滤 `status=="active"`（不多查一次库），`st.error` 计数 + 逐条显示 🔴🟡🔵 级别、已持续秒数、score 与前两条 reason。历史列表的每条也加状态徽标：`🔥活跃` / `✅已恢复(持续 X.Xs)`。
+
+值班体验的变化：打开看板第一眼看到的是**还没结束的事**，而不是按时间倒序的最新帧。
+
+### 11.10 效果对比与设计决策
+
+`scripts/alarm_lifecycle_demo.py` 实测（confirm=3, clear=2, cooldown=15s 的 29 帧时间线）：
+
+| | 旧行为（逐帧） | v1.1 生命周期 |
+|---|---|---|
+| 16 帧越限落库记录数 | **16 条** | **2 条** |
+| 何时恢复 | ❌ 无记录 | ✅ clear_time |
+| 持续多久 / 烧到几级 | ❌ 人工对时间戳 | ✅ duration_sec / peak severity |
+| 阈值边抖动 | ❌ 告警-恢复横跳刷屏 | ✅ 冷却期抑制（suppressed 计数可见） |
+
+| 决策 | 备选 | 为什么这么选 |
+|------|------|-------------|
+| 状态机纯内存、零 I/O | 每次判定查库 | `update()` 在每帧热路径上，只有产生事件才碰数据库 |
+| alarm_id = key@触发时间戳 | UUID | 可排序、可读、可复现，配对不依赖额外存储 |
+| escalated 原地 UPDATE | 插新行 | 一次事件恒一行，行数=事件数 |
+| 默认关闭（不调 enable 即旧行为） | 默认开启 | 向后兼容：现有用户的告警行为一字不变 |
+| `reset()` 清通道不清 stats | 全清 | 观测/触发计数是累计监控指标，通道状态是运行时状态，语义不同 |
+| suppressed 走计数不走事件 | 静默丢弃 | 「被压制的报警」本身是重要信号，必须可观测 |
+
+测试 31 例分四层：策略校验（5）、状态机行为（15）、存储列与迁移（9）、管道端到端 + 旧行为对照组（2）。端到端用例里 InProcessBroker 是异步派发线程，断言前用 `wait_until(pred, timeout)` 轮询代替定长 `sleep`——这是异步测试防 flake 的标准姿势；对照组用例证明**不开生命周期开关时，逐帧 instant 告警的旧行为一字未变**。
+
+---
+
+## 第十二章 工程能力总结
+
+### 12.1 项目技术栈一览
 
 | 层级 | 技术 | 简历关键词 |
 |------|------|-----------|
@@ -1657,11 +1844,12 @@ while response is None:
 | 数据传输 | InProcess Pub/Sub + **MqttBroker(paho-mqtt)** | MQTT, 消息中间件, 云端部署 |
 | 时序存储 | SQLite WAL + Parquet | TSDB, 批量写入优化 |
 | 异常检测 | 规则引擎 + IsolationForest | ISO 26262, GB/T 38661 |
+| 报警管理 | **报警生命周期状态机**（去抖/升级/闭环/冷却抑制） | Alert Lifecycle, active/cleared |
 | 诊断协议 | UDS ISO 14229全栈实现 + **ISO 15765-2 (ISO-TP) 传输层** | OBD-II, DTC管理, UDS over CAN |
 | 可视化 | Streamlit Dashboard | 实时监控, 数据看板 |
-| 测试 | unittest 299个用例（裸环境261 + 依赖门控38） | TDD, 覆盖率, 测试替身 |
+| 测试 | unittest 352个用例（全量依赖 0 skip；可选依赖缺失时相应用例 skip） | TDD, 覆盖率, 测试替身 |
 
-### 11.2 面试话术要点
+### 12.2 面试话术要点
 
 1. **不要说"我用了Python"** → 说"基于SAE J1939标准实现了CAN报文解析链路"
 2. **不要说"做了异常检测"** → 说"设计了规则+ML融合的BMS异常评分体系，符合GB/T 38661"
@@ -1676,8 +1864,11 @@ while response is None:
 7. **强调踩坑经历**：大小端位提取bug、12位非对齐信号、`bytearray` 缓冲区复用、
    静默总线上 `--duration` 死等、amqtt 与 paho 同线程事件循环互锁、
    Windows 控制台 GBK 打印 emoji 崩溃、ECU 服务线程被一帧畸形数据打死——这些证明你真的动手做过
+8. **不要说"做了告警功能"** → 说"设计了报警生命周期状态机：连帧确认去抖、严重级只升不降原地改写、
+   恢复确认后 clear_time 闭环、冷却期抑制防抖——16 帧越限只落 2 条记录，
+   还能回答每次报警持续多久、烧到过几级；旧库 ALTER TABLE 原地迁移，不开开关行为一字不变"
 
-### 11.3 后续提升方向
+### 12.3 后续提升方向
 
 | 方向 | 具体行动 | 难度 | 状态 |
 |------|---------|------|------|
@@ -1693,5 +1884,5 @@ while response is None:
 
 ---
 
-> 📝 **文档版本**: v1.2 | **最后更新**: 2026-12-10
+> 📝 **文档版本**: v1.3 | **最后更新**: 2026-12-11
 > **配套仓库**: https://github.com/liucm668/vehicle-health-monitor

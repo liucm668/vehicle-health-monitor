@@ -196,18 +196,38 @@ class MqttPublisher:
         self.broker.publish(msg)
         self._msg_count += 1
 
-    def publish_alert(self, alert_type: str, details: dict, severity: str = "warning") -> None:
-        """发布异常告警"""
+    def publish_alert(
+        self,
+        alert_type: str,
+        details: dict,
+        severity: str = "warning",
+        *,
+        timestamp: float | None = None,
+        alarm_id: str | None = None,
+        lifecycle: str = "instant",
+    ) -> None:
+        """发布异常告警
+
+        v1.1 生命周期扩展（均可选，缺省即旧版逐帧告警行为）:
+            timestamp: 事件时间（默认取 now）；cleared 事件必须带观测时间，
+                       否则闭环时长会用落库时刻计算而不准
+            alarm_id: 报警实例ID，triggered/escalated/cleared 事件配对用
+            lifecycle: "instant"(旧行为) / "triggered" / "escalated" / "cleared"
+        """
+        ts = timestamp if timestamp is not None else time.time()
         payload = {
-            "timestamp": time.time(),
+            "timestamp": ts,
             "vehicle_id": self.vehicle_id,
             "alert_type": alert_type,
             "severity": severity,
             "details": details,
+            "alarm_id": alarm_id,
+            "lifecycle": lifecycle,
         }
         msg = MqttMessage(
             topic=f"{self.topic_prefix}/alert",
             payload=payload,
+            timestamp=ts,
         )
         self.broker.publish(msg)
         # 与 publish_decoded 保持一致：漏了这一行会让 messages_published 少算所有告警，
