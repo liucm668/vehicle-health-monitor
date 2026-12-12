@@ -28,8 +28,11 @@ import sys
 import time
 from pathlib import Path
 
+# 仓库根（脚本自身定位，与 CWD 无关）
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
 # 确保 src 在路径上
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(REPO_ROOT / "src"))
 
 # Windows 控制台 UTF-8
 if hasattr(sys.stdout, "reconfigure"):
@@ -125,7 +128,7 @@ def mode_loopback(duration: float = 5.0) -> int:
     from can_parser.can_decoder import CANDecoder
     from can_parser.dbc_parser import DBCParser
 
-    dbc_path = Path("data/dbc_files/sample_bms_gbt38661.dbc")
+    dbc_path = REPO_ROOT / "data/dbc_files/sample_bms_gbt38661.dbc"
     if not dbc_path.exists():
         print(f"❌ DBC 文件不存在: {dbc_path}")
         return 1
@@ -217,8 +220,12 @@ def mode_capture(args: argparse.Namespace) -> int:
 
     print(f"✅ CAN 接口已打开: {reader.resolved_channel} @ {args.bitrate} bit/s")
 
-    # 加载 DBC
+    # 加载 DBC（相对路径优先按 CWD，找不到时回退仓库根，保证任意目录可跑）
     dbc_path = Path(args.dbc)
+    if not dbc_path.is_absolute() and not dbc_path.exists():
+        fallback = REPO_ROOT / dbc_path
+        if fallback.exists():
+            dbc_path = fallback
     if not dbc_path.exists():
         print(f"❌ DBC 文件不存在: {dbc_path}")
         reader.close()
