@@ -23,7 +23,8 @@
 - [第十三章 SOH 健康度评估：给电池算一个"还能用几年"的分数](#第十三章-soh-健康度评估给电池算一个还能用几年的分数)
 - [第十四章 SOC 荷电状态估计：把库仑计数和电压观测两路独立信息用扩展卡尔曼滤波融合起来](#第十四章-soc-荷电状态估计把库仑计数和电压观测两路独立信息用扩展卡尔曼滤波融合起来)
 - [第十五章 实时车端监控链路：从 DBC 编码到控制台看板](#第十五章-实时车端监控链路从-dbc-编码到控制台看板)
-- [第十六章 工程能力总结](#第十六章-工程能力总结)
+- [第十六章 调试实录：把 8 红、1 错误、32 skip 清零到 604 全绿的一天](#第十六章-调试实录把-8-红1-错误32-skip-清零到-604-全绿的一天)
+- [第十七章 工程能力总结](#第十七章-工程能力总结)
 
 ---
 
@@ -2499,13 +2500,409 @@ EKF 独立校验发现偏差 >10% 连续 5 帧 → 发布 `soc_disagreement` 告
 VirtualBms 是**演示和测试工具**，不是实车 BMS 的替代品。它的帧是按 DBC
 编码的「理想信号」，没有真实总线的仲裁延迟、位错误、电磁干扰。
 `--source real` 路径（python-can 接真实 USB-CAN 适配器）才是实车，
-但需要硬件（见第十六章硬件清单）。
+但需要硬件（见 `docs/hardware_guide.md` 硬件指南）。
 
 ---
 
-## 第十六章 工程能力总结
+## 第十六章 调试实录：把 8 红、1 错误、32 skip 清零到 604 全绿的一天
 
-### 15.1 项目技术栈一览
+> v1.1-⑥ 新增。上一章把实时链路接了起来，这一章是它的「验收日」——一份完整的调试
+> 实录。你会看到：怎么读测试体检单、怎么判断"测试错还是实现错"、四个真实的检测链路
+> bug（falsy 时间戳、量化噪声、仿真器失真、死规则）、浮点数边界语义、依赖安装怎么把
+> skip 和 error 清零，以及两个和业务代码完全无关的工程大坑——git 凭证与 CRLF 换行符。
+> 所有数字都是当天实测，全部可复现。
+
+### 16.1 先读体检单再动手：FAIL / ERROR / SKIP 是三种病
+
+当天的起始体检单：
+
+```
+Ran 559 tests in 116s
+FAILED (failures=11, errors=1, skipped=32)
+```
+
+收工体检单：
+
+```
+Ran 604 tests
+OK (skipped=5)
+```
+
+新手看到"不绿"最容易犯的错，是把这三种情况当同一种病治。它们的病因和处方完全不同：
+
+| 类型 | 含义 | 典型病因 | 处方 |
+|------|------|---------|------|
+| **failure** | 测试跑完了，断言不成立 | 实现 bug / 测试期望写错 / 数据语义变了 | 看断言 diff，沿数据流找根因 |
+| **error** | 测试没跑完，抛了异常 | import 崩（缺依赖）、setUp 炸 | 看 traceback，缺什么补什么 |
+| **skip** | 测试被守卫主动跳过 | `skipUnless` 条件不满足（缺可选依赖、没硬件） | 装依赖 / 接硬件解锁，或确认守卫合理 |
+
+当天的 failures=11 拆开是：3 个管道集成测试（§16.3）+ 7 个 bench_capture（§16.9、§16.11）
++ 1 个虚拟时钟边界（§16.8）。两个容易忽略的细节：
+
+1. **loader error**：测试文件顶层 `import paho.mqtt` 失败时，整个文件 46 个用例**一个都
+   不会跑**，只在汇总里贡献 1 个 error。所以装完依赖后测试总数从 559 涨到 604——
+   46 个用例从"占位"变成真跑。
+2. **管道用 `tail` 不用 `head`**：`python -m unittest ... | head -5` 会提前关闭管道，
+   写入方收到 SIGPIPE 退出码非零，看起来像"测试炸了"，其实只是输出被截断。unittest
+   的汇总打在最后，取汇总永远用 `| tail -5`。
+
+修复顺序也有讲究：**先 failure（真 bug）→ 再 error（缺依赖）→ 最后审视 skip（守卫是否
+合理）**，每修一轮跑全量回归，防止修好一处撞坏另一处。
+
+### 16.2 第一课：集成测试必须对着真实接口写
+
+当天第一个任务是修 `test_degradation_lowers_soh`——它调用了 `SohEstimator` 上**根本不
+存在**的方法（凭印象猜的 API）。处理这类问题的纪律是：**先读源码拿真实接口，不猜方法
+名，也不为了让测试跑通给实现擅自加方法**。
+
+`src/anomaly_detection/soh_estimator.py` 里其实有两组容易混淆的 API：
+
+```python
+class ResistanceTracker:              # 内阻拟合子部件
+    def observe(self, voltage: float, current: float, timestamp: float = 0.0) -> bool   # :187
+    def estimate(self) -> float | None                                                  # :205
+
+class SohEstimator:                   # 五子项加权健康度评估（第十三章）
+    def observe(self, signal_name: str, value: float, timestamp: float = 0.0) -> None   # :295
+    def evaluate(self, timestamp: float) -> SohScore | None                             # :405
+```
+
+`estimate()` 是 ResistanceTracker 的方法；SohEstimator 对外只有 `evaluate()`。修好的测试
+（`tests/test_virtual_bms.py:454-478`）逐帧喂退化信号、末尾单次评估：
+
+```python
+soh.observe("InsulationResistance", values["InsulationResistance"], ts)
+soh.observe("BatteryCycleCount", values["BatteryCycleCount"], ts)
+...
+score = soh.evaluate(last_status_ts)
+self.assertLess(score.soh, 0.9)
+```
+
+还有三个坑直接写进了测试注释（:472-475）：`SohScore.soh` 是 0~1 量纲（不是百分数）；
+不能逐帧 `maybe_evaluate`（默认 60s 节流 > 测试的 30s 窗口，只会在故障注入前评估一次）；
+单次 `evaluate` 没有 EMA 历史，raw 即本次结果。
+
+**教训**：写集成测试前，打开实现文件把签名读完。接口靠猜，一分钟省下的阅读会换来
+一小时的调试。
+
+### 16.3 三个红的集成测试，七层根因（RC0–RC6）
+
+`TestPipelineIntegration`（`tests/test_virtual_bms.py:317`）里三个红的用例——
+`test_sensor_fault_raises_soc_disagreement`（:428）、`test_thermal_fault_raises_precursor`
+（:435）、`test_overvolt_raises_threshold_alert`（:446）——症状一模一样：**故障场景喂进
+管道，查告警表，空的**。
+
+直觉会喊"检测坏了"，但沿数据流逐层排查，挖出了七个相互独立的根因（Root Cause 0~6），
+**全部在测试侧，实现一行没动**：
+
+| # | 根因 | 证据位置 |
+|---|------|---------|
+| RC0 | 没调 `orch.start()`——订阅者只在 start() 里注册，管道根本没接线 | `src/data_pipeline/pipeline_orchestrator.py:245-268` |
+| RC1 | 异步竞态：分发在后台线程，喂完帧立刻查库必空；~1700 条消息要轮询 `stats.delivered` 稳定后再 `store.flush()` | 绿色姿势参照 `tests/test_data_pipeline.py:273-275` |
+| RC2 | `store.get_active_alerts(200)`——200 绑到了**第一个位置参数 `vehicle_id`**，SQL 变成 `WHERE vehicle_id=200`，永远查空 | `src/storage/time_series_store.py:248` |
+| RC3 | `get_active_alerts` 只返回 `status='active'`，而 active 只在启用报警生命周期后出现；不开生命周期时应改用 `get_alert_history(limit=5000)` | `time_series_store.py:250` |
+| RC4 | 没调 `enable_soc_estimation()`——它是 `soc_disagreement` 告警的**唯一来源** | `pipeline_orchestrator.py:195` |
+| RC5 | 没调 `enable_thermal_protection()`——`thermal_runaway_precursor` 复合规则不在手动 add 的 7 条标准规则里 | `pipeline_orchestrator.py:146-164` |
+| RC6 | 断言对象错了：规则告警的 `alert_type` 是 `f"anomaly_{signal_name}"`，复合规则名只进 `details.reasons`（`"[thermal_runaway_precursor] ..."`） | `pipeline_orchestrator.py:488,500` |
+
+RC4 的修复还带着两个必须与仿真器对齐的参数：`enable_soc_estimation(rated_capacity_ah=60.0,
+discharge_negative=True)`——60Ah 与 `VirtualBms.CAPACITY_AH` 一致，`discharge_negative`
+对应「负电流=放电」约定（第十五章 15.3）。
+
+顺带一提，第五个用例 `test_healthy_drive_has_no_critical`（:398）当时是**「错的原因而
+绿」**：管道压根没启动（RC0），当然一条告警都没有——断言"无 critical"空洞地成立。
+集成测试里"绿"也要问一句：是因为系统正确，还是因为系统没跑？
+
+**方法论**：集成测试全红时别盯着断言 diff 空想，**沿数据流把链路逐环打勾**：管道启动了
+吗 → 消息送达了吗 → 查询写对了吗 → 检测器开了吗 → 断言的字段对吗。给每层根因编号
+（RC0、RC1……）的价值在于：每层都有独立证据，修完一层重跑一层，不会互相掩盖。
+
+### 16.4 RC7：`ts=0.0` 是 falsy——一个 `or` 吞掉了虚拟时钟
+
+RC0-RC6 修完，5 个集成测试全绿（全套件 failures 11→8）。但对健康场景做告警扫描时露出
+马脚：**没注入任何故障，却出现 19 条 `soc_disagreement` 误报**。沿告警链路追时间戳，
+抓到一个实现层的 quirk：
+
+```python
+# src/data_pipeline/pipeline_orchestrator.py:289（修前）
+ts = timestamp or time.time()
+```
+
+虚拟时钟的**首帧 timestamp 恰好是 0.0**——Python 里 `0.0` 是 falsy，`or` 直接短路到
+`time.time()`，把墙钟时间（约 17.6 亿秒）混进了虚拟时间轴（0~55 秒）。下游一切按
+时间戳比较的逻辑——滑窗、变化率、节流——全被这一个点打乱。
+
+```python
+# 修后（:299）
+ts = timestamp if timestamp is not None else time.time()
+```
+
+**新手必背**：Python 的 falsy 家族有 `0`、`0.0`、`""`、`[]`、`{}`、`None`。
+`x = value or default` 在 value 为**任何** falsy 值时都会走 default；「只在 None 时用
+默认值」的正确写法永远是 `value if value is not None else default`。车辆数据里 0 是
+合法物理值（0A 电流、0°C 温差、t=0 起始帧），这条纪律是保命的。
+
+### 16.5 RC8：1°C 量化的谎言——表观温升速率 10°C/s
+
+健康场景还剩一批 `anomaly_BatteryTemp` 误报。看数据：仿真里 BatteryTemp 30 秒从 25°C
+爬到 30°C，真实斜率只有 0.11~0.18°C/s，远低于 1.0°C/s 的告警阈值，可规则 30 秒内报了
+5 次 critical。为什么？
+
+**DBC 里 BatteryTemp 的分辨率是 1°C**（factor=1.0，廉价 BMS 常见的整数上报），采样周期
+0.1s。温度序列是台阶状的：25,25,25,...,26,26,...,27。跨整数边界的瞬间单帧差分
+ΔT=1.0、Δt=0.1，**表观速率 = 10°C/s**——阈值的 10 倍；不跨边界时表观速率 = 0。
+单帧变化率规则在量化信号上只能看到 0 或 10°C/s 两种取值，**与真实升温快慢完全无关**。
+
+修法不是调阈值（调到 10°C/s 以上会漏掉真热失控），而是换判据——用滑窗最小二乘的
+`TrendRule` 替换 `RateOfChangeRule`（`src/anomaly_detection/thermal_rules.py`）：
+
+```python
+# 修前：单帧变化率，量化台阶上必然误报
+RateOfChangeRule("BatteryTemp", max_rate=1.0, unit="°C/s")
+# 修后：20 点（≈2s@100ms 周期）窗口回归斜率 + R² 门控
+TrendRule("BatteryTemp", direction="rising", window_size=20,
+          min_slope=1.0, min_r2=0.5, unit="°C")
+```
+
+窗口回归把量化台阶平均掉：健康台阶的窗口斜率 ≈ 真实斜率 0.18 ≪ 1.0，沉默；热失控
+每帧 +1°C 的真实斜率 10°C/s ≫ 1.0，照样抓住。R²≥0.5 保证是「持续上升」而不是两次
+随机跳动。代价是晚 ~2s 触发——对「前兆」类告警完全可接受。实测：健康行驶误报
+critical×5→0；单帧版曾在过充/劣化工况把正常温升的台阶叠加压差条件后误报
+`thermal_runaway_precursor` ×252/×190 条，窗口版归零；热失控故障场景检出保持。
+
+**教训**：`(T[n] − T[n−k]) / (k·dt)` 是真实 BMS 工程里温升速率的标准算法。设计阈值前
+先问信号的**分辨率与采样间隔**——否则会把测量仪器的刻度当成物理世界的变化。
+
+### 16.6 RC9：仿真器自己撒了谎——端电压少了内阻压降
+
+当天最深的 bug。症状：健康场景 EKF 估计的 SOC 恒定在 ~90.5%，而仿真器真值 ~80%——
+**+10.5 个百分点的系统性偏差**，连续 5 帧超过 10% 阈值就报 `soc_disagreement`（16.4
+那 19 条误报的主力）；真该报警的 sensor_fault 场景反而检不出来。
+
+排查先排除库仑计数：估计值从 90.5 缓慢漂到 89.08，斜率与 SOC_Display 一致，积分本身
+正常。问题出在 **OCV 锚点**——EKF 用电压观测做修正，假设 `端电压 V = OCV(SOC) + I·R`，
+观测时先减掉 I·R 再查 OCV-SOC 表（第十四章）。但 `VirtualBms` 发帧时**把 OCV 值直接当
+端电压用了**——没有内阻压降。估计器多减了一次不存在的 I·R，OCV 查表就系统性偏移。
+
+修复在仿真器侧（`src/can_capture/virtual_bms.py:371-376`）：
+
+```python
+# 端电压含压降（CELL_RESISTANCE_MOHM = 1.0，与 SocEstimator 默认一致）
+v_cell_sag = current * self.CELL_RESISTANCE_MOHM * 1e-3
+vmax = cell_v + v_cell_sag + st["spread"] / 2 + noise_v
+```
+
+放电时电流为负 → 端电压低于 OCV，物理正确。还有一个建模决策值得注意：degradation
+场景的「内阻×4」（`r_pack_mult`）**没有**乘进 sag——×4 建模的是包级接触电阻增长，
+单体直流内阻保持基准值，两个电阻不在一个层级，不能混用。
+
+结果：健康场景误报 19→0；sensor_fault 场景 EKF 估计 79.3% 贴合真值、BMS 自报
+SOC_Display=93.6%（+15% 故障偏移），偏差 14.7 > 10 → 稳定检出 ×49 条。
+
+**教训**：**数据源也是被测系统的一部分**。仿真器越逼真，测试才越可信——它失真时，
+整条检测链路跟着瞎，还会嫁祸给下游（这个 bug 第一眼看像"EKF 标定不行"，真凶却是
+上游发帧的物理模型）。
+
+### 16.7 RC10：severity_weight=1 的死规则——过压告警永远不响
+
+最后一个红：`test_overvolt_raises_threshold_alert`。过充场景 MaxCellVoltage 已拉到
+4.35V（超限 4.2V），告警表还是空的。这次不是测试的锅——是规则本身「死」了：
+
+规则引擎的评分公式是 `score = severity_weight × 归一化超限位置`。过压规则的
+`severity_weight=1`，电压顶到天上去，得分也只有零点几，**永远够不到 warning 线
+（0.3）**——这条规则从上线起就没响过一声。改成 `severity_weight=30`
+（`src/data_pipeline/pipeline_orchestrator.py:99`），并用真实数字做端到端标定：
+
+| MaxCellVoltage | 得分 | 等级 |
+|---|---|---|
+| 4.242V | 0.30 | warning 下限 |
+| 4.25V | 0.357 | warning |
+| 4.284V | 0.60 | critical 下限 |
+| 4.30V | 0.714 | critical |
+| 4.35V（故障注入值） | 1.00 | critical |
+
+测试实测检出 ×11 条 critical。`tests/test_alarm_manager.py` 的夹具同步按 4.25V/4.35V
+两档做了端到端标定断言。
+
+**教训**：加了规则 ≠ 规则生效。每条规则都要用边界数字**端到端标定**——warning 下限在
+哪、critical 下限在哪、故障注入值落在哪一档——标定表写进测试断言，才算闭环。
+
+### 16.8 浮点累加的边界：为什么是 11 帧而不是 10 帧
+
+当天最后一个 failure 是 `test_virtual_clock_timestamps_step_exactly`（:151）：
+duration=1.0s、周期 0.1s，应该产几帧？直觉说 10 帧（0.0~0.9），实测却有 11 个时间点
+（0.0~1.0）。谁对？
+
+答案藏在浮点数里。虚拟钟是累加推进的（`virtual_bms.py:211` `_clock += cycle_sec`，
+循环条件 `:190` `_clock < duration`），而 0.1 累加 10 次**不等于 1.0**，等于
+0.9999999999999999——仍然小于 1.0，于是第 11 个 cycle 照样执行，时间戳舍入到 1.0。
+这不是 bug，是 IEEE 754 浮点加法的自然结果；末帧「该不该有」是**语义问题**而非数值
+问题。与维护者确认按闭区间语义后，测试对齐 11 个点：
+
+```python
+expected = [round(i * 0.1, 6) for i in range(11)]   # tests/test_virtual_bms.py:158
+self.assertEqual(stamps, expected)
+```
+
+**教训**：测浮点时间轴，先问清区间语义（开/闭），再按实现的实际累加方式推期望帧数；
+拿 `duration / cycle` 心算，迟早栽在 off-by-one 上。
+
+### 16.9 清零 skip 与 error：依赖安装的正确姿势
+
+failure 修完，回头清 32 个 skip 和 1 个 error——这不是「面子工程」，每个 skip 背后
+都是一段没被覆盖的检测路径：
+
+1. **`pip install python-can`**（pyproject 的 `hardware` extra）：解锁
+   `test_can_bus_reader.py` 22 个 `skipUnless` 用例，全过；bench_capture 的 capture 模式
+   用例（虚拟 CAN 口收发）也靠它，之前红的 7 个 bench 用例里 2 个由此转绿。
+2. **`pip install paho-mqtt amqtt`**：`test_mqtt_real_broker.py` 的 loader error 消失，
+   46 个用例从「没跑」变成真跑——amqtt 在测试进程里起一个**真实 MQTT broker**，
+   paho 客户端连它做发布/订阅/断线重连，全过。测试总数 559→604。
+
+安装过程有个坑值得记录：amqtt **硬 pin** `websockets<16`，pip 日志出现
+
+```
+Attempting uninstall: websockets
+  Found existing installation: websockets 16.0
+  Successfully uninstalled websockets-16.0
+Successfully installed ... websockets-15.0.1 ...
+```
+
+——已有的 websockets 16.0 被**降级**到 15.0.1。仓库里 streamlit 也依赖 websockets，
+降级会不会弄坏看板？实测 dashboard 正常，无冲突；这个结论写进了 pyproject.toml 注释，
+免得后人再纠结一遍。
+
+**教训**：装依赖要读 pip 的 uninstall/降级日志；版本被改动时，**实测受影响的其他
+依赖方**，并把结论留在配置文件里。
+
+最终体检单 `Ran 604 tests — OK (skipped=5)`。剩下 5 个 skip 全是正当环境守卫——
+**不是所有 skip 都要清零**，分清「该解锁的」和「该保留的」，本身就是测试治理的一部分。
+
+### 16.10 代码之外的两大工程坑
+
+#### 坑一：git push 报 SEC_E_NO_CREDENTIALS——凭证明明在
+
+症状：`git fetch / push` 直接失败：
+
+```
+fatal: schannel: AcquireCredentialsHandle failed: error calling
+       AcquireCredentialsHandle (SEC_E_NO_CREDENTIALS)
+```
+
+排查三步：
+
+1. `git config --list | grep credential` —— **空的**。这套 git 从没配置过凭证助手，
+   schannel（Windows 原生 TLS 后端）不知道去哪拿凭证。
+2. `cmdkey /list | findstr git` —— Windows 凭据库里**有** `git:https://github.com`
+   条目（用户名 + PAT）。凭证存在，只是 git 不会去读。
+3. 验证凭证有效：`git -c credential.helper=wincred credential fill`（stdin 喂
+   `protocol=https` / `host=github.com`）——能吐出用户名和 token。
+
+修复一行：`git config credential.helper wincred`（写入仓库级 .git/config）——
+wincred 助手会从 Windows 凭据库读凭证，git 与凭证库就此接上。
+
+还有个**红鲱鱼**：`gh auth status` 同时报 "token invalid"，差点得出"令牌真失效了"的
+结论。实际上 gh 的校验请求走 `api.github.com`，而校园网 DNS 把这个域名污染解析到了
+8.8.4.4；`github.com` 本身解析正常、443 可达，git push 根本不走 api.github.com——
+所以 git 全程不受影响。**教训**：「凭证失效」和「网络不通」是两种病，先分清工具访问的
+是哪个域名，再分别验证解析（`Resolve-DnsName`）与连通（`Test-NetConnection -Port 443`）。
+另外自动化脚本里加 `GIT_TERMINAL_PROMPT=0`，防止 git 弹交互式提示把脚本挂死。
+
+#### 坑二：CRLF——16 行改动伪装成 916 行 diff
+
+提交前 `git diff --stat` 吓一跳：
+
+```
+src/can_capture/virtual_bms.py  | 916 +++++-----
+tests/test_virtual_bms.py       | 959 +++++-----
+```
+
+virtual_bms.py 当天只改了 16 行，哪来的 916 行？一条命令看穿：
+
+```
+git diff --ignore-cr-at-eol --stat
+src/can_capture/virtual_bms.py  |  16 ++-
+tests/test_virtual_bms.py       | 157 +++++---
+```
+
+忽略行尾差异后，diff 缩回真实大小——**整个文件的行尾被翻转了**。字节级验证：HEAD
+版本 CRLF=0、LF=453（Unix 行尾），工作区版本 CRLF=463、LF=0（Windows 行尾）。某个
+编辑器/工具重写文件时按 CRLF 保存，git 认为"每一行都变了"。
+
+处理分两步：
+
+1. **治标**：把翻转的文件字节级转回 LF（`data.replace(b"\r\n", b"\n")`），diff 收敛到
+   真实的 221+/85−，再提交。
+2. **治本**：仓库根加 `.gitattributes`：
+
+```
+* text=auto eol=lf
+*.docx binary
+```
+
+`text=auto` 让 git 自动识别文本文件、入库统一 LF；`eol=lf` 规定检出也是 LF——无论哪个
+编辑器怎么保存，git 侧都稳定。`*.docx binary` 显式豁免仓库里唯一的二进制文件
+（knowledge_guide.docx），防止被当文本做行尾转换而损坏。
+
+**新手背景**：Unix 用 `\n`（LF）换行，Windows 用 `\r\n`（CRLF）。同一段文字两种字节
+表示，跨平台协作若不约定行尾，每次保存都可能变成「全文件重写」，code review 时真实
+改动被淹没在噪声里。
+
+### 16.11 顺手发现的小坑：脚本资源路径不能依赖 CWD
+
+`scripts/bench_capture.py` 找 DBC 文件用的是相对路径 `data/dbc_files/sample_bms_gbt38661.dbc`
+——从仓库根跑没问题；测试框架用 subprocess 从 `tests/` 目录调它，loopback 模式 4 个用例
+全报「❌ DBC 文件不存在」。文件明明在仓库里——**相对路径是相对当前工作目录（CWD）
+解析的，不是相对脚本所在位置**。
+
+修法：用 `__file__` 定位仓库根：
+
+```python
+REPO_ROOT = Path(__file__).resolve().parent.parent   # scripts/ 的上一级 = 仓库根
+sys.path.insert(0, str(REPO_ROOT / "src"))
+dbc_path = REPO_ROOT / "data/dbc_files/sample_bms_gbt38661.dbc"
+```
+
+用户传入的 `--dbc` 参数保持 CLI 语义：相对路径先按 CWD 解析，找不到再回退仓库根。
+修完从 tests/ 目录和仓库根各跑一遍，18/18 全绿。
+
+**教训**：脚本里的路径分两类——**自带资源**（DBC、配置、模型文件）用 `__file__` 相对
+定位；**用户输入**用 CWD 相对定位。混用会让脚本「换个目录就坏」。
+
+### 16.12 方法论复盘：调试是一场证据游戏
+
+回看这一天的每一处修复，都带着数字证据：
+
+| 问题 | 症状 | 根因 | 修法 | 证据 |
+|------|------|------|------|------|
+| 3 个红集成测试 | 查告警永远为空 | RC0-RC6 七层测试侧设置问题 | 逐层修测试 helper | 5/5 绿，failures 11→8 |
+| falsy 时间戳 | 首帧 ts 混入墙钟 | `timestamp or time.time()` 吞掉 0.0 | `if timestamp is not None` | 时间轴恢复，误报源头之一消除 |
+| 温升误报 | 健康 30s critical×5 | 1°C 量化 × 0.1s 采样 = 表观 10°C/s | TrendRule 窗口回归 + R² | 误报→0，过充误报 ×252→0 |
+| SOC 系统偏差 | est 90.5 vs 真值 80（+10.5pp） | 仿真器端电压缺 IR sag | VirtualBms 加 I·R 压降 | 误报 19→0，故障检出 ×49 |
+| 过压死规则 | 4.35V 不报警 | severity_weight=1，得分永远低于线 | weight=30 + 边界标定 | 4.25V→warning，4.35V→critical×11 |
+| 11 帧还是 10 帧 | 时间戳断言失败 | 浮点累加 0.9999... < 1.0 | 确认闭区间语义，对齐 11 点 | test_virtual_bms 全绿 |
+| 32 skip + 1 error | 检测路径未覆盖 | 可选依赖缺失 | python-can、paho-mqtt、amqtt | 604 用例 OK（skipped=5） |
+
+三条可以带走的原则：
+
+1. **先分类，再对症。** failure / error / skip 三种「不绿」的排查路径完全不同，混着修
+   会互相掩盖。
+2. **每处修复都要有数字对照。** 「误报 19→0」「检出 ×49」比「应该修好了」诚实得多；
+   数字也防止修好一处撞坏另一处——所以每轮都要全量回归。
+3. **测试与实现打架时，先问谁错了。** RC0-RC6 七层全是测试错，RC7-RC10 全是实现错。
+   判断标准不是「哪边改起来省事」，而是**哪边违背了物理事实或接口契约**：0.0 是合法
+   时间戳（实现错）、量化台阶不是温升（实现错）、SOC 端电压必须含内阻压降（仿真器
+   错）、weight=1 够不到告警线（实现错）；而调不存在的方法（测试错）、把 200 绑错
+   位置参数（测试错）。
+
+当天提交：`33e803a`（RC7-RC10 修复 + 测试对齐）、`50ffe82`（bench_capture 工具 +
+硬件指南 + 18 测试）、`edcb84a`（脚本路径与 CWD 解耦）、`c298230`（.gitattributes）。
+
+---
+
+## 第十七章 工程能力总结
+
+### 17.1 项目技术栈一览
 
 | 层级 | 技术 | 简历关键词 |
 |------|------|-----------|
@@ -2520,9 +2917,9 @@ VirtualBms 是**演示和测试工具**，不是实车 BMS 的替代品。它的
 | SOC估计 | **标量卡尔曼滤波**（库仑计数预测 + OCV-SOC查表观测，负载方差膨胀权重调度，SOH×温度容量联动，BMS自报独立校验） | Battery SOC, State of Charge, Kalman Filter, EKF |
 | 诊断协议 | UDS ISO 14229全栈实现 + **ISO 15765-2 (ISO-TP) 传输层** | OBD-II, DTC管理, UDS over CAN |
 | 可视化 | Streamlit Dashboard | 实时监控, 数据看板 |
-| 测试 | unittest 491个用例（全量依赖 0 skip；可选依赖缺失时相应用例 skip） | TDD, 覆盖率, 测试替身 |
+| 测试 | unittest 604个用例全绿（依赖装齐后仅 5 个环境守卫 skip；可选依赖缺失时相应用例 skip 守护） | TDD, 覆盖率, 测试替身 |
 
-### 15.2 面试话术要点
+### 17.2 面试话术要点
 
 1. **不要说"我用了Python"** → 说"基于SAE J1939标准实现了CAN报文解析链路"
 2. **不要说"做了异常检测"** → 说"设计了规则+ML融合的BMS异常评分体系，符合GB/T 38661"
@@ -2536,7 +2933,11 @@ VirtualBms 是**演示和测试工具**，不是实车 BMS 的替代品。它的
    把进程内直连和 CAN 传输层做成可互换，`UdsClient` 和 7 个 UDS 服务一行没改"
 7. **强调踩坑经历**：大小端位提取bug、12位非对齐信号、`bytearray` 缓冲区复用、
    静默总线上 `--duration` 死等、amqtt 与 paho 同线程事件循环互锁、
-   Windows 控制台 GBK 打印 emoji 崩溃、ECU 服务线程被一帧畸形数据打死——这些证明你真的动手做过
+   Windows 控制台 GBK 打印 emoji 崩溃、ECU 服务线程被一帧畸形数据打死、
+   `ts or time.time()` 吞掉虚拟时钟的 0.0、1°C 量化造出 10°C/s 表观温升、
+   仿真器端电压缺内阻压降把 EKF 带偏 10.5 个百分点、severity_weight=1 的死规则、
+   schannel SEC_E_NO_CREDENTIALS 与 DNS 污染的双重假象、CRLF 翻转把 16 行改动
+   伪装成 916 行 diff——这些证明你真的动手做过
 8. **不要说"做了告警功能"** → 说"设计了报警生命周期状态机：连帧确认去抖、严重级只升不降原地改写、
    恢复确认后 clear_time 闭环、冷却期抑制防抖——16 帧越限只落 2 条记录，
    还能回答每次报警持续多久、烧到过几级；旧库 ALTER TABLE 原地迁移，不开开关行为一字不变"
@@ -2556,7 +2957,7 @@ VirtualBms 是**演示和测试工具**，不是实车 BMS 的替代品。它的
     BMS 自报 SOC_Display 不融合、留作独立校验，持续分歧触发 soc_disagreement 告警——
     +2A 传感器偏差、2 小时恒流场景纯库仑 RMSE 2.3% vs EKF 0.5%"
 
-### 15.3 后续提升方向
+### 17.3 后续提升方向
 
 | 方向 | 具体行动 | 难度 | 状态 |
 |------|---------|------|------|
@@ -2571,8 +2972,11 @@ VirtualBms 是**演示和测试工具**，不是实车 BMS 的替代品。它的
 | CAN-FD | ISO-TP 已支持 64 字节 DLC 与单帧 PCI 转义，但 `CANBusReader` 还只发经典帧 | ⭐⭐ | ⏳ 缺硬件 |
 | SOH容量标定 | v1.1-③ 用退化痕迹加权打分；真值 SOH 需安时积分容量标定（依赖 SOC 观测），再用 EKF 融合两路证据 | ⭐⭐⭐ | 🟡 SOC 观测已随 v1.1-④ 落地，容量标定融合待做 |
 | SOC 多状态 EKF | v1.1-④ 是 SOC 单状态标量卡尔曼；下一步联合辨识内阻/SOC（多状态 EKF），难点在电压方程里两者耦合、需激励充分才可观测 | ⭐⭐⭐ | ⏳ |
+| ~~检测链路校准~~ | ~~故障注入全场景验证：误报清零、检出率标定~~ | ⭐⭐ | ✅ v1.1-⑥ 已完成（RC7-RC10，见第十六章） |
+| ~~测试套件全绿~~ | ~~FAIL/ERROR/SKIP 逐项清零~~ | ⭐⭐ | ✅ v1.1-⑥ 已完成（604 用例 OK，见第十六章） |
+| ~~台架采集脚本~~ | ~~probe/loopback/capture 三模式 CLI + 硬件指南~~ | ⭐ | ✅ v1.1-⑥ 已完成（`scripts/bench_capture.py` + `docs/hardware_guide.md`） |
 
 ---
 
-> 📝 **文档版本**: v1.7 | **最后更新**: 2026-12-11
+> 📝 **文档版本**: v1.8 | **最后更新**: 2026-12-12
 > **配套仓库**: https://github.com/liucm668/vehicle-health-monitor
