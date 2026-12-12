@@ -442,12 +442,16 @@ class TestOrchestratorIntegration(unittest.TestCase):
         )
 
     def test_lifecycle_end_to_end(self):
+        # RC10 再校准：默认 MaxCellVoltage ThresholdRule 现带 severity_weight=30
+        # （warning 下限 4.242V，critical 下限 4.284V）。旧用例的 6.0/9.0V 是
+        # 迁就 weight=1 死规则计分的非物理假值，现改用真实过充电压：
+        # 4.25V→0.357(warning)，4.35V→1.0(critical)。
         # 帧1 越限但去抖未满 → 无告警
-        self.feed(6.0, 1000.0)
+        self.feed(4.25, 1000.0)
         self.assertTrue(wait_until(lambda: self.store.total_signals >= 1))
         self.assertEqual(self.store.total_alerts, 0)
         # 帧2 确认 → 恰好 1 条 active
-        self.feed(6.0, 1000.1)
+        self.feed(4.25, 1000.1)
         self.assertTrue(wait_until(lambda: self.store.total_alerts == 1))
         active = self.store.get_active_alerts()
         self.assertEqual(len(active), 1)
@@ -455,13 +459,13 @@ class TestOrchestratorIntegration(unittest.TestCase):
         self.assertEqual(active[0]["severity"], "warning")
         self.assertEqual(active[0]["alarm_id"], f"{KEY}@1000.100000")
         # 帧3/4 持续越限 → 防轰炸：仍然只有 1 条
-        self.feed(6.0, 1000.2)
-        self.feed(6.0, 1000.3)
+        self.feed(4.25, 1000.2)
+        self.feed(4.25, 1000.3)
         self.assertTrue(wait_until(lambda: self.store.total_signals >= 4))
         time.sleep(0.15)
         self.assertEqual(self.store.total_alerts, 1)
-        # 帧5 恶化到 9.0V → 原地升级为 critical，不新增记录
-        self.feed(9.0, 1000.4)
+        # 帧5 恶化到 4.35V → 原地升级为 critical，不新增记录
+        self.feed(4.35, 1000.4)
         self.assertTrue(
             wait_until(
                 lambda: (a := self.store.get_active_alerts())
@@ -506,10 +510,11 @@ class TestLegacyBehaviorUnchanged(unittest.TestCase):
         self.addCleanup(self.pipeline.stop)
 
     def test_per_frame_alerts_still_instant(self):
+        # 4.25V → RC10 校准后的 warning 档（见 test_lifecycle_end_to_end 注释）
         for i, ts in enumerate((2000.0, 2000.1)):
             self.pipeline.on_decoded_frame(
                 "BMS_VOLTAGE_01",
-                {KEY: {"value": 6.0, "unit": "V", "raw": 0}},
+                {KEY: {"value": 4.25, "unit": "V", "raw": 0}},
                 timestamp=ts,
             )
             _ = i

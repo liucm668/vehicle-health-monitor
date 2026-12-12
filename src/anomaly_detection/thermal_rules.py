@@ -4,7 +4,11 @@ GB 38031-2020 要求电池系统具备热失控报警能力。热失控不是突
 而有可观测的前兆链：内短路 → 单体电压骤降/压差拉大 → 温升加速 →
 绝缘劣化 → 热失控。本模块把这条前兆链做成四条可组合的规则：
 
-1. RateOfChangeRule("BatteryTemp")     温升速率 dT/dt（复用 rule_engine 现有规则）
+1. TrendRule("BatteryTemp")             温升持续上升趋势（滑窗最小二乘斜率。
+                                        GB/T 38661 温度按 1°C 量化，100ms 周期
+                                        下单帧表观速率只有 0 或 10°C/s 两种
+                                        取值，与真实温升快慢无关，故温升判据
+                                        不能用单帧变化率规则）
 2. PlungeRule("MinCellVoltage")         电压骤降（内短路特征，带方向）
 3. TrendRule("InsulationResistance")    绝缘电阻持续下降趋势（滑窗最小二乘斜率）
 4. CompositeRule(...)                   复合判定：「温升快 + 压差大」同时满足
@@ -31,7 +35,6 @@ from .rule_engine import (
     AnomalyResult,
     ConsistencyRule,
     DetectionRule,
-    RateOfChangeRule,
 )
 
 __all__ = [
@@ -363,14 +366,31 @@ def default_thermal_rules() -> list[DetectionRule]:
 
     Returns:
         四条规则的**新实例**（每次调用都新建，避免跨引擎共享状态）:
-        1. BatteryTemp 温升速率 > 1°C/s（GB 38031 热失控报警的温升判据量级）
+        1. BatteryTemp 上升趋势: 20 点（≈2s@100ms 周期）窗口回归斜率 >= 1°C/s
+           且 R²>=0.5（GB 38031 热失控报警的温升判据量级）。用 TrendRule 而非
+           单帧变化率：GB/T 38661 温度按 1°C 量化上报，跨整数边界的单帧表观
+           速率恒为 10°C/s，与真实升温快慢无关——单帧阈值区分不了 0.18°C/s
+           的正常行车温升与 1.5°C/s 的热失控，窗口回归把量化台阶平均掉
         2. MinCellVoltage 2秒内骤降 >= 0.3V（内短路特征）
         3. InsulationResistance 20点窗口斜率 <= -1 kΩ/s 且 R²>=0.5（绝缘持续劣化）
         4. 复合:「BatteryTemp 温升快 + 单体压差 > 0.1V」10秒内同时出现
-           → 热失控前兆，critical
+           → 热失控前兆，critical。温升子条件同样用窗口趋势而非单帧变化率：
+           实测单帧版在过充/劣化工况把正常温升的量化台阶误判为"温升快"，
+           叠加压差条件后误报 thermal_runaway_precursor（overvolt ×252 /
+           degradation ×190 条）；窗口回归晚 ~2s 触发，对前兆类告警可接受
     """
     return [
-        RateOfChangeRule("BatteryTemp", max_rate=1.0, unit="°C/s"),
+        # RC8-temp: 此前为 RateOfChangeRule("BatteryTemp", max_rate=1.0)，
+        # 健康行驶 30s 稳定误报 critical×5（1°C 量化台阶 / 0.1s 采样间隔
+        # = 10°C/s 表观尖峰），见 docstring 第 1 条
+        TrendRule(
+            "BatteryTemp",
+            direction="rising",
+            window_size=20,
+            min_slope=1.0,
+            min_r2=0.5,
+            unit="°C",
+        ),
         PlungeRule("MinCellVoltage", max_drop=0.3, window_sec=2.0, min_points=2, unit="V"),
         TrendRule(
             "InsulationResistance",
@@ -383,7 +403,14 @@ def default_thermal_rules() -> list[DetectionRule]:
         CompositeRule(
             "thermal_runaway_precursor",
             conditions=[
-                RateOfChangeRule("BatteryTemp", max_rate=1.0, unit="°C/s"),
+                TrendRule(
+                    "BatteryTemp",
+                    direction="rising",
+                    window_size=20,
+                    min_slope=1.0,
+                    min_r2=0.5,
+                    unit="°C",
+                ),
                 ConsistencyRule(
                     "MaxCellVoltage", "MinCellVoltage", expected_diff=0.0, tolerance=0.1
                 ),

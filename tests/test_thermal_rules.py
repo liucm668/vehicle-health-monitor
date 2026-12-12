@@ -39,7 +39,7 @@ from data_pipeline.pipeline_orchestrator import PipelineOrchestrator  # noqa: E4
 from data_pipeline.time_series_store import TimeSeriesStore  # noqa: E402
 
 THERMAL_NAMES = [
-    "rate_BatteryTemp_max1.0°C/s",
+    "trend_BatteryTemp_rising_slope1.0°C/s_w20",
     "plunge_MinCellVoltage_drop0.3V_in2.0s",
     "trend_InsulationResistance_falling_slope1.0kΩ/s_w20",
     "thermal_runaway_precursor",
@@ -350,7 +350,7 @@ class TestDefaultThermalRules(unittest.TestCase):
 
     def test_types(self):
         rules = default_thermal_rules()
-        self.assertIsInstance(rules[0], RateOfChangeRule)
+        self.assertIsInstance(rules[0], TrendRule)  # RC8-temp: 量化信号用窗口回归
         self.assertIsInstance(rules[1], PlungeRule)
         self.assertIsInstance(rules[2], TrendRule)
         self.assertIsInstance(rules[3], CompositeRule)
@@ -427,24 +427,32 @@ class TestOrchestratorThermalProtection(unittest.TestCase):
 
     def test_thermal_runaway_timeline(self):
         t = 3000.0
-        for i in range(5):  # t0-t4 正常基线：25°C / 3.88-3.90V / 绝缘 5000kΩ
-            feed_frame(self.pipeline, t + i, 25.0, 3.88, 3.90, 5000.0 - 5 * i)
-        self.assertTrue(wait_until(lambda: self.store.total_signals >= 20))
+        # t0-t19 正常基线：25°C / 3.88-3.90V / 绝缘 5000kΩ。
+        # TrendRule 是 w20 全窗口拟合（thermal_rules.py:201 窗口不满直接 None），
+        # 必须先喂满 20 帧基线。绝缘保持恒定——旧用例逐帧 -5kΩ 的缓降
+        # 在满窗后会凑出 5kΩ/s 的 IR 下降趋势，干扰计数。
+        for i in range(20):
+            feed_frame(self.pipeline, t + i, 25.0, 3.88, 3.90, 5000.0)
+        self.assertTrue(wait_until(lambda: self.store.total_signals >= 80))
         self.assertEqual(self.store.total_alerts, 0)
-        # t5 热失控前兆：温升 3°C/s + 单体压差拉大到 0.15V
-        feed_frame(self.pipeline, t + 5, 28.0, 3.75, 3.90, 4970.0)
-        self.assertTrue(wait_until(lambda: self.store.total_alerts >= 2))
-        # t6/t7 温差持续、温升停止：复合规则只在 MaxCellVoltage 上每帧再触发
-        feed_frame(self.pipeline, t + 6, 28.0, 3.75, 3.90, 4960.0)
-        feed_frame(self.pipeline, t + 7, 28.0, 3.75, 3.90, 4950.0)
-        self.assertTrue(wait_until(lambda: self.store.total_alerts == 4))
+        # t20-t25 热失控前兆：温升 3°C/s + 单体压差拉大到 0.15V。
+        # 爬坡期窗口内大半还是基线平段，slope<1.0°C/s，规则保持静默。
+        for i, temp in enumerate((28.0, 31.0, 34.0, 37.0, 40.0, 43.0)):
+            feed_frame(self.pipeline, t + 20 + i, temp, 3.75, 3.90, 5000.0)
+        # t26-t36 温度平台（热积聚期，温升停止但窗口内趋势未消失）：
+        # 实测 t27 起窗口 slope≥1.0 且 R²≥0.5，温升趋势 + 压差一致性
+        # 关联满足 → thermal_runaway_precursor 在双信号上每帧触发，
+        # 触发区间 t27-t36 共 10 帧（t37 起爬坡段完全滑出窗口）。
+        for i in range(11):
+            feed_frame(self.pipeline, t + 26 + i, 43.0, 3.75, 3.90, 5000.0)
+        self.assertTrue(wait_until(lambda: self.store.total_alerts == 20))
         time.sleep(0.15)
-        self.assertEqual(self.store.total_alerts, 4)  # 无关信号不带发 → 数量精确
+        self.assertEqual(self.store.total_alerts, 20)  # 无关信号不带发 → 数量精确
         rows = self.store.get_alert_history()
         temp_rows = [r for r in rows if r["alert_type"] == "anomaly_BatteryTemp"]
         max_rows = [r for r in rows if r["alert_type"] == "anomaly_MaxCellVoltage"]
-        self.assertEqual(len(temp_rows), 1)   # 温升只在 t5 报一次（t6 起 rate=0）
-        self.assertEqual(len(max_rows), 3)    # 压差持续 → t5/t6/t7 各一条（即时模式）
+        self.assertEqual(len(temp_rows), 10)  # trend+复合 t27-t36 每帧各一条
+        self.assertEqual(len(max_rows), 10)   # 压差持续 → 复合每帧在 MaxCellVoltage 触发
         for r in rows:
             self.assertEqual(r["severity"], "critical")  # 热失控前兆没有温和档
             self.assertEqual(r["status"], "instant")
@@ -468,12 +476,18 @@ class TestThermalWithLifecycle(unittest.TestCase):
 
     def test_dedup_and_clear(self):
         t = 4000.0
-        for i in range(5):
+        # 基线 20 帧填满 TrendRule w20 窗口（详见 timeline 用例注释）
+        for i in range(20):
             feed_frame(self.pipeline, t + i, 25.0, 3.88, 3.90, 5000.0)
-        self.assertTrue(wait_until(lambda: self.store.total_signals >= 20))
+        self.assertTrue(wait_until(lambda: self.store.total_signals >= 80))
         self.assertEqual(self.store.total_alerts, 0)
-        # t5 前兆爆发 → 两条 critical active
-        feed_frame(self.pipeline, t + 5, 28.0, 3.75, 3.90, 4970.0)
+        # t20-t25 温升 3°C/s 爬坡 + 压差 0.15V（窗口未满趋势，静默）
+        for i, temp in enumerate((28.0, 31.0, 34.0, 37.0, 40.0, 43.0)):
+            feed_frame(self.pipeline, t + 20 + i, temp, 3.75, 3.90, 5000.0)
+        # t26-t37 温度平台：t27 前兆爆发 → 两条 critical active；
+        # t37 起爬坡段完全滑出窗口 → 温度趋势静默
+        for i in range(12):
+            feed_frame(self.pipeline, t + 26 + i, 43.0, 3.75, 3.90, 5000.0)
         self.assertTrue(wait_until(lambda: len(self.store.get_active_alerts()) == 2))
         active = self.store.get_active_alerts()
         self.assertEqual(
@@ -482,10 +496,11 @@ class TestThermalWithLifecycle(unittest.TestCase):
         )
         for r in active:
             self.assertEqual(r["severity"], "critical")
-        # t6/t7 温升停止(rate=0) → BatteryTemp 满 clear_frames=2 闭环；
-        # 压差持续 → MaxCellVoltage 保持 active 且防轰炸
-        feed_frame(self.pipeline, t + 6, 28.0, 3.75, 3.90, 4960.0)
-        feed_frame(self.pipeline, t + 7, 28.0, 3.75, 3.90, 4950.0)
+        # t38-t40：BatteryTemp 满 clear_frames=2 连续静默帧（t37/t38）闭环；
+        # 压差持续 + 复合规则关联窗（10s，末次温升命中 t36）未过期
+        # → MaxCellVoltage 保持 active 且防轰炸
+        for i in range(3):
+            feed_frame(self.pipeline, t + 38 + i, 43.0, 3.75, 3.90, 5000.0)
         self.assertTrue(wait_until(lambda: len(self.store.get_active_alerts()) == 1))
         active = self.store.get_active_alerts()
         self.assertEqual(active[0]["alert_type"], "anomaly_MaxCellVoltage")

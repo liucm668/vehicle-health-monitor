@@ -153,6 +153,8 @@ class VirtualBms(CANDataSource):
         self._rng = random.Random(seed)
         self._encoder: DBCEncoder | None = None
         self._opened = False
+        self._fault_active: bool = False
+        self._fault_type_active: str | None = None
         self._reset_state()
 
     # ------------------------------------------------------------------
@@ -267,7 +269,7 @@ class VirtualBms(CANDataSource):
         self._temp = 25.0            # 电池温度 °C
         self._insulation = self.BASE_INSULATION_KOHM
         self._fault_active = False
-        self._fault_type_active: str | None = None
+        self._fault_type_active = None
         self._fault_t0 = 0.0
         self._fault_snap_temp = 25.0
         self._fault_snap_cell_v = 3.8
@@ -363,10 +365,18 @@ class VirtualBms(CANDataSource):
         current = self._last_current()
         noise_v = self._rng.gauss(0, 0.002)
         cell_v = st["cell_v"]
-        vmax = cell_v + st["spread"] / 2 + noise_v
+        # RC9: 单体端电压 = OCV + I×R_cell（放电 I<0 → 被负载拉低），与
+        # pack_voltage 的 IR 压降同一物理（:374 r_pack = N_SERIES×R_cell）。
+        # 此前 vmax/vmin 是纯 OCV，而 SocEstimator 的 IR 修正按约定假设
+        # 端电压含压降（CELL_RESISTANCE_MOHM 注释即"与 SocEstimator 默认
+        # 一致"），90A 放电时凭空抬回 +0.09V → OCV 查表偏高 ~10 个 SOC 点
+        # → 健康工况持续误报 soc_disagreement。不乘 r_pack_mult：劣化×4
+        # 建模的是包级接触电阻增长，单体直流内阻保持基准值。
+        v_cell_sag = current * self.CELL_RESISTANCE_MOHM * 1e-3
+        vmax = cell_v + v_cell_sag + st["spread"] / 2 + noise_v
         if st["vmax_override"] == st["vmax_override"]:  # 非 NaN → 有 override
             vmax = max(vmax, st["vmax_override"])
-        vmin = cell_v - st["spread"] / 2 + st["vmin_extra"] + self._rng.gauss(0, 0.002)
+        vmin = cell_v + v_cell_sag - st["spread"] / 2 + st["vmin_extra"] + self._rng.gauss(0, 0.002)
         # 包电压 = 串联 OCV 之和 + 负载压降（I<0 放电 → 端电压被拉低）
         r_pack = self.N_SERIES * self.CELL_RESISTANCE_MOHM * 1e-3 * st["r_pack_mult"]
         pack_voltage = self.N_SERIES * cell_v + current * r_pack

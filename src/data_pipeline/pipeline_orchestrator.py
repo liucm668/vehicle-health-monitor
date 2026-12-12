@@ -96,7 +96,14 @@ class PipelineOrchestrator:
         if rule_engine is None:
             rule_engine = RuleEngine()
             # BMS标准规则 (GB/T 38661)
-            rule_engine.add_rule(ThresholdRule("MaxCellVoltage", upper=4.2))
+            # RC10: 单边 upper 的 ThresholdRule 按 超出量/|upper| × severity_weight 计分
+            # (rule_engine.py:111)。默认 weight=1 时 4.35V 只有 0.15/4.2=0.036，
+            # 要到 warning(0.3) 需 5.46V——物理不可达，规则形同虚设（历史上
+            # overvolt 场景的 MaxCellVoltage 告警全靠复合规则误打误撞兜底）。
+            # weight=30: 4.25V→0.357(warning) 4.3V→0.714(critical) 4.35V→1.0。
+            rule_engine.add_rule(
+                ThresholdRule("MaxCellVoltage", upper=4.2, severity_weight=30.0)
+            )
             rule_engine.add_rule(ThresholdRule("MinCellVoltage", lower=2.5))
             rule_engine.add_rule(ThresholdRule("PackVoltage", lower=240.0, upper=440.0))
             rule_engine.add_rule(ThresholdRule("SOC_Display", lower=0.0, upper=100.0))
@@ -286,7 +293,10 @@ class PipelineOrchestrator:
             signals: {"SignalName": {"value": 1500.0, "unit": "rpm", "raw": 12000}, ...}
             timestamp: Unix时间戳，默认当前时间
         """
-        ts = timestamp or time.time()
+        # timestamp=0.0（虚拟时钟首帧）是合法值，不能用 `or` 判真值：
+        # 否则首帧被换成墙钟（远大于后续 0.1, 0.2...），SOC 估计积分永远
+        # dt<0 走 out_of_order 分支被冻结，健康工况也会误报 soc_disagreement
+        ts = timestamp if timestamp is not None else time.time()
         self.publisher.publish_decoded(message_name, signals, ts)
 
     def on_alert(
