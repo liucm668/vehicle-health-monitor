@@ -1,0 +1,6 @@
+# 统一行尾约定：文本文件仓库存储与检出均为 LF，
+# 防止 Windows 下编辑器/工具重写造成整文件 CRLF 翻转、污染 diff
+* text=auto eol=lf
+
+# 二进制文件显式豁免（text=auto 已可自动探测，此处双保险）
+*.docx binary
