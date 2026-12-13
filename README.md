@@ -4,8 +4,8 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-592%20passing-brightgreen)]()
-[![Status](https://img.shields.io/badge/Status-P6%20done-blue)]()
+[![Tests](https://img.shields.io/badge/Tests-604%20passing-brightgreen)]()
+[![Status](https://img.shields.io/badge/Status-v1.1%20done-blue)]()
 
 ## 📋 项目概述
 
@@ -35,6 +35,7 @@
 - **UDS over CAN**: ISO 15765-2 (ISO-TP) 分段传输层，SF/FF/CF/FC 四种帧型 + 块大小/STmin 流控，诊断仪侧与 ECU 侧各一个状态机，`UdsClient` 靠结构化类型换传输层而一行不改
 - **可视化看板**: Streamlit实时监控面板，信号波形 + 异常趋势 + 告警分析一体化展示
 - **实车/云端对接**: `CANBusReader`(python-can 适配层，22 种接口) 与 `MqttBroker`(真实 MQTT broker)，与 `VirtualECU`/`InProcessBroker` 实现同一套抽象基类，换实现类即可从单机仿真切到实车+云端，上层代码零改动
+- **检测链路校准**: v1.1-⑥ 故障注入全场景验证——健康场景误报清零、过压/SOC说谎/热失控/SOH退化检出阈值标定（RC7-RC10，详见学习文档第十六章）；配 `bench_capture.py` 台架采集 CLI（probe/loopback/capture 三模式）与 `docs/hardware_guide.md` 硬件指南
 
 ## 🎯 对标岗位
 
@@ -87,7 +88,7 @@ vehicle-health-monitor/
 │       └── can_transport.py # P6: CanLink抽象 + 诊断仪侧/ECU侧两个传输实现
 ├── dashboard/
 │   └── app.py               # Streamlit实时监控面板（v1.1 含AI异常分析+活跃报警面板）
-├── tests/                   # 单元测试 (592 tests)
+├── tests/                   # 单元测试 (604 tests)
 ├── data/dbc_files/          # DBC通信矩阵文件
 │   ├── sample_powertrain.dbc      # 3报文/14信号，11位标准帧，全Intel小端（讲语法用）
 │   └── sample_bms_gbt38661.dbc    # 6报文/26信号，29位扩展帧，全Motorola大端（真车BMS）
@@ -99,9 +100,14 @@ vehicle-health-monitor/
 │   ├── thermal_runaway_demo.py # v1.1-②: 热失控前兆演示（绝缘劣化→内短路→前兆critical全链路）
 │   ├── soh_degradation_demo.py # v1.1-③: SOH退化时间线演示（出厂→1年→3年→近寿终四阶段打分）
 │   ├── soc_drive_cycle_demo.py # v1.1-④: SOC驾驶循环演示（+2A传感器偏差下纯库仑漂移 vs EKF修正，打印RMSE对比）
-│   └── live_monitor.py      # v1.1-⑤: 实时车端监控控制台（VirtualBms→DBC编码→CAN帧→解码→编排→ANSI看板，4主题订阅）
 │   ├── uds_demo.py          # UDS诊断流程演示（进程内直连）
-│   └── uds_over_can_demo.py # P6: UDS over CAN演示（打印线上每一帧的分段过程）
+│   ├── uds_over_can_demo.py # P6: UDS over CAN演示（打印线上每一帧的分段过程）
+│   ├── live_monitor.py      # v1.1-⑤: 实时车端监控控制台（VirtualBms→DBC编码→CAN帧→解码→编排→ANSI看板，4主题订阅）
+│   └── bench_capture.py     # v1.1-⑥: 台架采集CLI（probe/loopback/capture 三模式，DBC路径CWD无关）
+├── docs/
+│   └── hardware_guide.md    # v1.1-⑥: USB-CAN适配器硬件台架指南（接线/安全规程/FAQ）
+├── knowledge_guide.md       # 学习文档 v1.8（17章，零基础友好，含第十六章调试实录）
+├── knowledge_guide.docx     # 由 generate_knowledge_doc.py 从 md 生成
 └── pyproject.toml           # Python项目配置
 ```
 
@@ -125,12 +131,12 @@ python -m venv .venv
 source .venv/bin/activate  # Linux/Mac
 # .venv\Scripts\activate   # Windows
 
-# 3. 运行全部测试 (592 tests, ~110s；可选依赖缺失时相应用例 skip)
+# 3. 运行全部测试 (604 tests, ~135s；可选依赖缺失时相应用例 skip)
+python -m unittest discover -s tests -p "test_*.py" -v
 # 3b. 实时车端监控（虚拟BMS，无需硬件）
 python scripts/live_monitor.py --source virtual --scenario drive --no-realtime --duration 60
 # 3c. 注入传感器故障（SOC_Display偏+15%→EKF独立校验→soc_disagreement告警）
 python scripts/live_monitor.py --source virtual --scenario drive --no-realtime --duration 60 --fault-after 10 --fault-type sensor_fault
-python -m unittest discover -s tests -p "test_*.py" -v
 
 # 4. 运行演示脚本
 python scripts/can_capture.py --source virtual --scenario mixed --duration 5
@@ -174,6 +180,7 @@ streamlit run dashboard/app.py
 | **v1.1-③** | SOH健康度评估：内阻最小二乘拟合 + 五子项加权(缺失重归一化) + EMA平滑 + `/soh`快照 + 分级退化告警 + `enable_soh_estimation()` 管道接线 | 42 | ✅ 完成 |
 | **v1.1-④** | SOC荷电状态估计：EKF融合库仑计数+OCV-SOC观测 + IR修正 + SOH/温度容量联动 + BMS自报独立校验(soc_disagreement告警) + `enable_soc_estimation()` 管道接线 | 61 | ✅ 完成 |
 | **v1.1-⑤** | 实时车端监控链路：DBCEncoder(物理值→CAN帧) + VirtualBms(虚拟BMS节点,4场景+故障注入) + live_monitor.py(控制台ANSI看板,4主题订阅) | 91 | ✅ 完成 |
+| **v1.1-⑥** | 检测链路校准与台架采集：故障注入全场景误报清零、检出标定(RC7-RC10：falsy时间戳/TrendRule量化免疫/IR sag/severity_weight) + bench_capture.py三模式CLI + docs/hardware_guide.md + 测试套件全绿 | 18 | ✅ 完成 |
 
 ### 测试统计
 
@@ -184,20 +191,22 @@ streamlit run dashboard/app.py
 python -m pytest tests -q
 # 388 passed in 80.45s                              ← v1.1-② 时点
 # 430 passed in 93.25s                              ← v1.1-③ 时点
-# 592 passed in 105.76s                             ← 当前（v1.1-④），全量依赖，0 skip
+# 592 passed in 105.76s                             ← v1.1-④ 时点
+# 604 passed in 134.49s                             ← 当前（v1.1-⑥），全量依赖，0 skip
 
 # 方式二：标准库 unittest —— 零额外依赖，裸环境也能跑
 python -m unittest discover -s tests -p "test_*.py"
 # Ran 388 tests in 78.371s — OK                     ← v1.1-② 时点
 # Ran 430 tests in 90.934s — OK                     ← v1.1-③ 时点
-# Ran 592 tests in 103.293s — OK                    ← 当前（v1.1-④），全量依赖
+# Ran 592 tests in 103.293s — OK                    ← v1.1-④ 时点
+# Ran 604 tests in 131.610s — OK                    ← 当前（v1.1-⑥），全量依赖，0 skip
 
 # 带覆盖率（.coverage / htmlcov/ 已在 .gitignore 中）
 python -m pytest tests --cov=src --cov-report=term-missing
 ```
 
 **测试数随依赖浮动**：可选依赖缺失时对应用例是 skip 而不是失败。
-裸环境（只有 numpy）`544 passed, 38 skipped`（= 全量 592 减去下表的依赖门控 skip；
+裸环境（只有 numpy）`566 passed, 38 skipped`（= 全量 604 减去下表的依赖门控 skip；
 SOC/SOH/热失控/报警等纯逻辑用例不依赖任何可选包，裸环境照跑），
 每处 skip 都有 `@unittest.skipUnless(find_spec(...))` 门控：
 
@@ -272,7 +281,7 @@ uv pip install --python .venv/Scripts/python.exe amqtt
 ### 项目整体亮点
 - **零外部依赖设计**：InProcessBroker替代MQTT、SQLite替代TSDB，展示架构权衡能力
 - **端到端数据链路**：VirtualECU → CAN解码 → MQTT → 时序存储 → AI检测 → Dashboard
-- **592个单元测试**：覆盖解析器、管道、AI模型、报警生命周期、热失控前兆、SOH/SOC估计、UDS协议、ISO-TP、实车适配层全链路；可选依赖缺失时 skip 而非失败，裸环境 453 个照跑
+- **604个单元测试**：覆盖解析器、管道、AI模型、报警生命周期、热失控前兆、SOH/SOC估计、检测链路校准、UDS协议、ISO-TP、实车适配层、台架采集全链路；可选依赖缺失时 skip 而非失败，裸环境 566 个照跑
 - **车辆工程视角**：DBC/SAE J1939/GB/T 38661/ISO 14229/ISO 15765-2标准驱动开发
 
 ## 📚 技术参考
